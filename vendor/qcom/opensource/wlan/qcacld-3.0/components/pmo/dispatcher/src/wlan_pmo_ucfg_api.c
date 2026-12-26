@@ -302,6 +302,18 @@ ucfg_pmo_get_mc_addr_list(struct wlan_objmgr_psoc *psoc,
 	return pmo_core_get_mc_addr_list(psoc, vdev_id, mc_list_req);
 }
 
+uint32_t ucfg_pmo_gtk_generation(struct wlan_objmgr_vdev *vdev)
+{
+	struct pmo_vdev_priv_obj *ctx = pmo_vdev_get_priv(vdev);
+	uint32_t generation;
+
+	qdf_spin_lock_bh(&ctx->pmo_vdev_lock);
+	generation = ctx->gtk_generation;
+	qdf_spin_unlock_bh(&ctx->pmo_vdev_lock);
+
+	return generation;
+}
+
 QDF_STATUS
 ucfg_pmo_cache_gtk_offload_req(struct wlan_objmgr_vdev *vdev,
 			       struct pmo_gtk_req *gtk_req)

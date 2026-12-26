@@ -203,9 +203,9 @@ void hdd_handle_cached_commands(void);
  * @vdev: VDEV objmgr pointer
  * @trigger: trigger reason for request
  *
- * Return: None
+ * Return: offload request status
  */
-void hdd_enable_arp_offload(struct hdd_adapter *adapter,
+QDF_STATUS hdd_enable_arp_offload(struct hdd_adapter *adapter,
 			    struct wlan_objmgr_vdev *vdev,
 			    enum pmo_offload_trigger trigger);
 
@@ -215,35 +215,11 @@ void hdd_enable_arp_offload(struct hdd_adapter *adapter,
  * @vdev: VDEV objmgr pointer
  * @trigger: trigger reason for request
  *
- * Return: None
+ * Return: offload request status
  */
-void hdd_disable_arp_offload(struct hdd_adapter *adapter,
+QDF_STATUS hdd_disable_arp_offload(struct hdd_adapter *adapter,
 			     struct wlan_objmgr_vdev *vdev,
 			     enum pmo_offload_trigger trigger);
-
-/**
- * hdd_enable_host_offloads() - Central API to enable the supported offloads
- * @adapter:   pointer to the adapter
- * @trigger: trigger reason for request
- *
- * Central function to enable the supported offloads
- *
- * Return: nothing
- */
-void hdd_enable_host_offloads(struct hdd_adapter *adapter,
-			      enum pmo_offload_trigger trigger);
-
-/**
- * hdd_disable_host_offloads() - Central API to disable the supported offloads
- * @adapter:   pointer to the adapter
- * @trigger: trigger reason for request
- *
- * Central function to disable the supported offloads
- *
- * Return: nothing
- */
-void hdd_disable_host_offloads(struct hdd_adapter *adapter,
-			       enum pmo_offload_trigger trigger);
 
 /**
  * hdd_set_grat_arp_keepalive() - Enable gratuitous ARP keepalive
@@ -307,9 +283,9 @@ void hdd_ipv4_notifier_work_queue(struct work_struct *work);
  * @vdev: VDEV objmgr pointer
  * @trigger: trigger reason to enable ns offload
  *
- * Return: nothing
+ * Return: offload request status
  */
-void hdd_enable_ns_offload(struct hdd_adapter *adapter,
+QDF_STATUS hdd_enable_ns_offload(struct hdd_adapter *adapter,
 			   struct wlan_objmgr_vdev *vdev,
 			   enum pmo_offload_trigger trigger);
 
@@ -319,9 +295,9 @@ void hdd_enable_ns_offload(struct hdd_adapter *adapter,
  * @vdev: VDEV objmgr pointer
  * @trigger: trigger reason to enable ns offload
  *
- * Return: nothing
+ * Return: offload request status
  */
-void hdd_disable_ns_offload(struct hdd_adapter *adapter,
+QDF_STATUS hdd_disable_ns_offload(struct hdd_adapter *adapter,
 			    struct wlan_objmgr_vdev *vdev,
 			    enum pmo_offload_trigger trigger);
 
@@ -337,17 +313,19 @@ void hdd_disable_ns_offload(struct hdd_adapter *adapter,
 void hdd_send_ps_config_to_fw(struct hdd_adapter *adapter);
 #else /* WLAN_NS_OFFLOAD */
 static inline
-void hdd_enable_ns_offload(struct hdd_adapter *adapter,
+QDF_STATUS hdd_enable_ns_offload(struct hdd_adapter *adapter,
 			   struct wlan_objmgr_vdev *vdev,
 			   enum pmo_offload_trigger trigger)
 {
+	return QDF_STATUS_SUCCESS;
 }
 
 static inline
-void hdd_disable_ns_offload(struct hdd_adapter *adapter,
+QDF_STATUS hdd_disable_ns_offload(struct hdd_adapter *adapter,
 			    struct wlan_objmgr_vdev *vdev,
 			    enum pmo_offload_trigger trigger)
 {
+	return QDF_STATUS_SUCCESS;
 }
 
 static inline

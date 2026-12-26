@@ -661,6 +661,8 @@ ucfg_pmo_get_mc_addr_list(struct wlan_objmgr_psoc *psoc,
 			  uint8_t vdev_id,
 			  struct pmo_mc_addr_list *mc_list_req);
 
+uint32_t ucfg_pmo_gtk_generation(struct wlan_objmgr_vdev *vdev);
+
 /**
  * ucfg_pmo_cache_gtk_offload_req(): API to cache gtk req in pmo vdev priv obj
  * @vdev: objmgr vdev handle
@@ -1714,6 +1716,11 @@ ucfg_pmo_get_mc_addr_list(struct wlan_objmgr_psoc *psoc,
 			  struct pmo_mc_addr_list *mc_list_req)
 {
 	return QDF_STATUS_SUCCESS;
+}
+
+static inline uint32_t ucfg_pmo_gtk_generation(struct wlan_objmgr_vdev *vdev)
+{
+	return 0;
 }
 
 static inline QDF_STATUS

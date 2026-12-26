@@ -184,18 +184,19 @@ int wlan_hdd_rx_thread_suspend(struct hdd_context *hdd_ctx)
  *
  * Central function to enable GTK offload.
  *
- * Return: nothing
+ * Return: offload request status
  */
-static void hdd_enable_gtk_offload(struct wlan_objmgr_vdev *vdev)
+static QDF_STATUS hdd_enable_gtk_offload(struct wlan_objmgr_vdev *vdev)
 {
 	QDF_STATUS status;
 
 	if (wlan_vdev_is_open_mode(vdev))
-		return;
+		return QDF_STATUS_SUCCESS;
 
 	status = ucfg_pmo_enable_gtk_offload_in_fwr(vdev);
 	if (status != QDF_STATUS_SUCCESS)
 		hdd_debug("Failed to enable gtk offload");
+	return status;
 }
 
 #ifdef WLAN_FEATURE_IGMP_OFFLOAD
@@ -252,48 +253,7 @@ hdd_send_igmp_offload_params(struct hdd_adapter *adapter,
 	return status;
 }
 
-/**
- * hdd_enable_igmp_offload() - enable GTK offload
- * @adapter: pointer to the adapter
- * @vdev: VDEV objmgr pointer
- *
- * Enable IGMP offload in suspended case to save power
- *
- * Return: nothing
- */
-static void hdd_enable_igmp_offload(struct hdd_adapter *adapter,
-				    struct wlan_objmgr_vdev *vdev)
-{
-	QDF_STATUS status;
-
-	status = hdd_send_igmp_offload_params(adapter, vdev, true);
-	if (status != QDF_STATUS_SUCCESS)
-		hdd_debug("Failed to enable igmp offload");
-}
-
-/**
- * hdd_disable_igmp_offload() - disable GTK offload
- * @adapter: pointer to the adapter
- * @vdev: VDEV objmgr pointer
- *
- * Enable IGMP offload in suspended case to save power
- *
- * Return: nothing
- */
-static void hdd_disable_igmp_offload(struct hdd_adapter *adapter,
-				     struct wlan_objmgr_vdev *vdev)
-{
-	QDF_STATUS status;
-
-	status = hdd_send_igmp_offload_params(adapter, vdev, false);
-	if (status != QDF_STATUS_SUCCESS)
-		hdd_debug("Failed to disable igmp offload");
-}
 #else
-static inline void hdd_enable_igmp_offload(struct hdd_adapter *adapter,
-					   struct wlan_objmgr_vdev *vdev)
-{}
-
 static inline QDF_STATUS
 hdd_send_igmp_offload_params(struct hdd_adapter *adapter,
 			     struct wlan_objmgr_vdev *vdev, bool enable)
@@ -301,9 +261,6 @@ hdd_send_igmp_offload_params(struct hdd_adapter *adapter,
 	return QDF_STATUS_SUCCESS;
 }
 
-static inline void hdd_disable_igmp_offload(struct hdd_adapter *adapter,
-					    struct wlan_objmgr_vdev *vdev)
-{}
 #endif
 
 /**
@@ -313,16 +270,16 @@ static inline void hdd_disable_igmp_offload(struct hdd_adapter *adapter,
  *
  * Central function to disable GTK offload.
  *
- * Return: nothing
+ * Return: offload request status
  */
-static void hdd_disable_gtk_offload(struct hdd_adapter *adapter,
+static QDF_STATUS hdd_disable_gtk_offload(struct hdd_adapter *adapter,
 				    struct wlan_objmgr_vdev *vdev)
 {
 	struct pmo_gtk_rsp_req gtk_rsp_request;
 	QDF_STATUS status;
 
 	if (wlan_vdev_is_open_mode(vdev))
-		return;
+		return QDF_STATUS_SUCCESS;
 
 	/* ensure to get gtk rsp first before disable it*/
 	gtk_rsp_request.callback = wlan_hdd_cfg80211_update_replay_counter_cb;
@@ -333,13 +290,14 @@ static void hdd_disable_gtk_offload(struct hdd_adapter *adapter,
 	status = ucfg_pmo_get_gtk_rsp(vdev, &gtk_rsp_request);
 	if (status != QDF_STATUS_SUCCESS) {
 		hdd_err("Failed to send get gtk rsp status:%d", status);
-		return;
+		return status;
 	}
 
 	hdd_debug("send get_gtk_rsp successful");
 	status = ucfg_pmo_disable_gtk_offload_in_fwr(vdev);
 	if (status != QDF_STATUS_SUCCESS)
 		hdd_info("Failed to disable gtk offload");
+	return status;
 }
 
 #ifdef WLAN_NS_OFFLOAD
@@ -508,7 +466,7 @@ static int hdd_fill_ipv6_ac_addr(struct inet6_dev *idev,
 	return 0;
 }
 
-void hdd_enable_ns_offload(struct hdd_adapter *adapter,
+QDF_STATUS hdd_enable_ns_offload(struct hdd_adapter *adapter,
 			   struct wlan_objmgr_vdev *vdev,
 			   enum pmo_offload_trigger trigger)
 {
@@ -516,7 +474,7 @@ void hdd_enable_ns_offload(struct hdd_adapter *adapter,
 	struct wlan_objmgr_psoc *psoc = hdd_ctx->psoc;
 	struct inet6_dev *in6_dev;
 	struct pmo_ns_req *ns_req;
-	QDF_STATUS status;
+	QDF_STATUS status = QDF_STATUS_E_INVAL;
 	int errno;
 	uint8_t vdev_id;
 
@@ -542,8 +500,10 @@ void hdd_enable_ns_offload(struct hdd_adapter *adapter,
 	}
 
 	ns_req = qdf_mem_malloc(sizeof(*ns_req));
-	if (!ns_req)
+	if (!ns_req) {
+		status = QDF_STATUS_E_NOMEM;
 		goto out;
+	}
 
 	ns_req->psoc = psoc;
 	ns_req->vdev_id = vdev_id;
@@ -568,7 +528,7 @@ void hdd_enable_ns_offload(struct hdd_adapter *adapter,
 				      ns_req->ipv6_addr_type, ns_req->scope,
 				      &ns_req->count);
 	if (errno) {
-		hdd_disable_ns_offload(adapter, vdev, trigger);
+		status = hdd_disable_ns_offload(adapter, vdev, trigger);
 		hdd_debug("Max supported addresses: disabling NS offload");
 		goto free_req;
 	}
@@ -578,7 +538,7 @@ void hdd_enable_ns_offload(struct hdd_adapter *adapter,
 				      ns_req->ipv6_addr_type, ns_req->scope,
 				      &ns_req->count);
 	if (errno) {
-		hdd_disable_ns_offload(adapter, vdev, trigger);
+		status = hdd_disable_ns_offload(adapter, vdev, trigger);
 		hdd_debug("Max supported addresses: disabling NS offload");
 		goto free_req;
 	}
@@ -604,9 +564,10 @@ free_req:
 
 out:
 	hdd_exit();
+	return status;
 }
 
-void hdd_disable_ns_offload(struct hdd_adapter *adapter,
+QDF_STATUS hdd_disable_ns_offload(struct hdd_adapter *adapter,
 			    struct wlan_objmgr_vdev *vdev,
 			    enum pmo_offload_trigger trigger)
 {
@@ -642,7 +603,7 @@ void hdd_disable_ns_offload(struct hdd_adapter *adapter,
 			SIR_OFFLOAD_DISABLE);
 out:
 	hdd_exit();
-
+	return status;
 }
 
 #if defined(WLAN_FEATURE_11BE_MLO) && defined(CFG80211_11BE_BASIC)
@@ -777,7 +738,7 @@ void hdd_ipv6_notifier_work_queue(struct work_struct *work)
 }
 #endif /* WLAN_NS_OFFLOAD */
 
-static void hdd_enable_hw_filter(struct wlan_objmgr_vdev *vdev)
+static QDF_STATUS hdd_enable_hw_filter(struct wlan_objmgr_vdev *vdev)
 {
 	QDF_STATUS status;
 
@@ -788,9 +749,10 @@ static void hdd_enable_hw_filter(struct wlan_objmgr_vdev *vdev)
 		hdd_info("Failed to enable hardware filter");
 
 	hdd_exit();
+	return status;
 }
 
-static void hdd_disable_hw_filter(struct wlan_objmgr_vdev *vdev)
+static QDF_STATUS hdd_disable_hw_filter(struct wlan_objmgr_vdev *vdev)
 {
 	QDF_STATUS status;
 
@@ -801,9 +763,10 @@ static void hdd_disable_hw_filter(struct wlan_objmgr_vdev *vdev)
 		hdd_info("Failed to disable hardware filter");
 
 	hdd_exit();
+	return status;
 }
 
-static void hdd_enable_action_frame_patterns(struct wlan_objmgr_vdev *vdev)
+static QDF_STATUS hdd_enable_action_frame_patterns(struct wlan_objmgr_vdev *vdev)
 {
 	QDF_STATUS status;
 
@@ -815,9 +778,10 @@ static void hdd_enable_action_frame_patterns(struct wlan_objmgr_vdev *vdev)
 		hdd_info("Failed to enable action frame patterns");
 
 	hdd_exit();
+	return status;
 }
 
-static void hdd_disable_action_frame_patterns(struct wlan_objmgr_vdev *vdev)
+static QDF_STATUS hdd_disable_action_frame_patterns(struct wlan_objmgr_vdev *vdev)
 {
 	QDF_STATUS status;
 
@@ -828,90 +792,85 @@ static void hdd_disable_action_frame_patterns(struct wlan_objmgr_vdev *vdev)
 		hdd_info("Failed to disable action frame patterns");
 
 	hdd_exit();
+	return status;
 }
 
-void hdd_enable_host_offloads(struct hdd_adapter *adapter,
-	enum pmo_offload_trigger trigger)
-{
+/* Submission results are valid only within one adapter's current PM callback. */
+struct hdd_offload_phase {
 	struct wlan_objmgr_vdev *vdev;
+	uint32_t gtk_generation;
+	bool gtk_done;
+	bool addr_done;
+	bool igmp_done;
+	bool hw_done;
+	bool action_done;
+};
 
-	hdd_enter();
-
-	vdev = hdd_objmgr_get_vdev_by_user(adapter->deflink,
-					   WLAN_OSIF_POWER_ID);
-	if (!vdev) {
-		hdd_err("vdev is NULL");
-		goto out;
-	}
-
-	if (!ucfg_pmo_is_vdev_supports_offload(vdev)) {
-		hdd_debug("offload is not supported on vdev opmode %d",
-			  adapter->device_mode);
-		goto put_vdev;
-	}
-
-	if (!ucfg_pmo_is_vdev_connected(vdev)) {
-		hdd_debug("offload is not supported on disconnected vdevs");
-		goto put_vdev;
-	}
-
-	hdd_debug("enable offloads");
-	hdd_enable_gtk_offload(vdev);
-	hdd_enable_arp_offload(adapter, vdev, trigger);
-	hdd_enable_ns_offload(adapter, vdev, trigger);
-	if (adapter->device_mode == QDF_STA_MODE)
-		hdd_enable_igmp_offload(adapter, vdev);
-
-	if (adapter->device_mode != QDF_NDI_MODE)
-		hdd_enable_hw_filter(vdev);
-	hdd_enable_action_frame_patterns(vdev);
-put_vdev:
-	hdd_objmgr_put_vdev_by_user(vdev, WLAN_OSIF_POWER_ID);
-out:
-	hdd_exit();
-
-}
-
-void hdd_disable_host_offloads(struct hdd_adapter *adapter,
-	enum pmo_offload_trigger trigger)
+static void hdd_apply_host_offloads(struct hdd_adapter *adapter,
+				    struct hdd_offload_phase *phase,
+				    enum pmo_offload_trigger trigger)
 {
+	bool enable = trigger == pmo_apps_suspend;
 	struct wlan_objmgr_vdev *vdev;
+	uint32_t generation;
+	QDF_STATUS status;
 
-	hdd_enter();
+	/* Take the reference under the same lock as default-link replacement. */
+	qdf_spin_lock_bh(&adapter->mc_list_lock);
+	vdev = hdd_objmgr_get_vdev_by_user(adapter->deflink, WLAN_OSIF_POWER_ID);
+	qdf_spin_unlock_bh(&adapter->mc_list_lock);
 
-	vdev = hdd_objmgr_get_vdev_by_user(adapter->deflink,
-					   WLAN_OSIF_POWER_ID);
-	if (!vdev) {
-		hdd_err("vdev is NULL");
-		goto out;
+	if (phase->vdev != vdev) {
+		if (phase->vdev)
+			hdd_objmgr_put_vdev_by_user(phase->vdev, WLAN_OSIF_POWER_ID);
+		*phase = (struct hdd_offload_phase){ .vdev = vdev };
+	} else if (vdev) {
+		hdd_objmgr_put_vdev_by_user(vdev, WLAN_OSIF_POWER_ID);
+	}
+	if (!vdev)
+		return;
+	if (!ucfg_pmo_is_vdev_supports_offload(vdev) ||
+	    !ucfg_pmo_is_vdev_connected(vdev)) {
+		*phase = (struct hdd_offload_phase){ .vdev = vdev };
+		return;
 	}
 
-	if (!ucfg_pmo_is_vdev_supports_offload(vdev)) {
-		hdd_info("offload is not supported on this vdev opmode: %d",
-				adapter->device_mode);
-			goto put_vdev;
+	generation = ucfg_pmo_gtk_generation(vdev);
+	if (phase->gtk_generation != generation)
+		*phase = (struct hdd_offload_phase){
+			.vdev = vdev, .gtk_generation = generation
+		};
+
+	if (!phase->gtk_done) {
+		status = enable ? hdd_enable_gtk_offload(vdev) :
+				  hdd_disable_gtk_offload(adapter, vdev);
+		phase->gtk_done = QDF_IS_STATUS_SUCCESS(status);
 	}
+	/* ARP and NS share one firmware image. Retry them in order as a pair. */
+	if (!phase->addr_done) {
+		QDF_STATUS arp_status;
 
-	if (!ucfg_pmo_is_vdev_connected(vdev)) {
-		hdd_info("vdev is not connected");
-		goto put_vdev;
+		arp_status = enable ? hdd_enable_arp_offload(adapter, vdev, trigger) :
+				      hdd_disable_arp_offload(adapter, vdev, trigger);
+		status = enable ? hdd_enable_ns_offload(adapter, vdev, trigger) :
+				  hdd_disable_ns_offload(adapter, vdev, trigger);
+		phase->addr_done = QDF_IS_STATUS_SUCCESS(arp_status) &&
+				   QDF_IS_STATUS_SUCCESS(status);
 	}
-
-	hdd_debug("disable offloads");
-	hdd_disable_gtk_offload(adapter, vdev);
-	hdd_disable_arp_offload(adapter, vdev, trigger);
-	hdd_disable_ns_offload(adapter, vdev, trigger);
-	if (adapter->device_mode == QDF_STA_MODE)
-		hdd_disable_igmp_offload(adapter, vdev);
-	if (adapter->device_mode != QDF_NDI_MODE)
-		hdd_disable_hw_filter(vdev);
-	hdd_disable_action_frame_patterns(vdev);
-
-put_vdev:
-	hdd_objmgr_put_vdev_by_user(vdev, WLAN_OSIF_POWER_ID);
-out:
-	hdd_exit();
-
+	if (adapter->device_mode == QDF_STA_MODE && !phase->igmp_done) {
+		status = hdd_send_igmp_offload_params(adapter, vdev, enable);
+		phase->igmp_done = QDF_IS_STATUS_SUCCESS(status);
+	}
+	if (adapter->device_mode != QDF_NDI_MODE && !phase->hw_done) {
+		status = enable ? hdd_enable_hw_filter(vdev) :
+				  hdd_disable_hw_filter(vdev);
+		phase->hw_done = QDF_IS_STATUS_SUCCESS(status);
+	}
+	if (!phase->action_done) {
+		status = enable ? hdd_enable_action_frame_patterns(vdev) :
+				  hdd_disable_action_frame_patterns(vdev);
+		phase->action_done = QDF_IS_STATUS_SUCCESS(status);
+	}
 }
 
 /**
@@ -1292,7 +1251,7 @@ static struct in_ifaddr *hdd_get_ipv4_local_interface(
 	return ifa;
 }
 
-void hdd_enable_arp_offload(struct hdd_adapter *adapter,
+QDF_STATUS hdd_enable_arp_offload(struct hdd_adapter *adapter,
 			    struct wlan_objmgr_vdev *vdev,
 			    enum pmo_offload_trigger trigger)
 {
@@ -1310,12 +1269,12 @@ void hdd_enable_arp_offload(struct hdd_adapter *adapter,
 	status = ucfg_pmo_check_arp_offload(psoc, trigger, vdev_id);
 	if (QDF_IS_STATUS_ERROR(status)) {
 		hdd_debug("ARP offload not required");
-		return;
+		return status;
 	}
 
 	arp_req = qdf_mem_malloc(sizeof(*arp_req));
 	if (!arp_req)
-		return;
+		return QDF_STATUS_E_NOMEM;
 
 	arp_req->psoc = psoc;
 	arp_req->vdev_id = vdev_id;
@@ -1353,6 +1312,7 @@ skip_cache_arp:
 
 free_req:
 	qdf_mem_free(arp_req);
+	return status;
 }
 
 #ifdef WLAN_FEATURE_ICMP_OFFLOAD
@@ -1502,7 +1462,7 @@ free_req:
 }
 #endif
 
-void hdd_disable_arp_offload(struct hdd_adapter *adapter,
+QDF_STATUS hdd_disable_arp_offload(struct hdd_adapter *adapter,
 			     struct wlan_objmgr_vdev *vdev,
 			     enum pmo_offload_trigger trigger)
 {
@@ -1515,13 +1475,13 @@ void hdd_disable_arp_offload(struct hdd_adapter *adapter,
 					    wlan_vdev_get_id(vdev));
 	if (status != QDF_STATUS_SUCCESS) {
 		hdd_debug("Flushing of ARP offload not required");
-		return;
+		return status;
 	}
 
 	status = ucfg_pmo_flush_arp_offload_req(vdev);
 	if (status != QDF_STATUS_SUCCESS) {
 		hdd_err("Failed to flush arp Offload");
-		return;
+		return status;
 	}
 
 	status = ucfg_pmo_disable_arp_offload_in_fwr(vdev, trigger);
@@ -1530,6 +1490,7 @@ void hdd_disable_arp_offload(struct hdd_adapter *adapter,
 			PMO_OFFLOAD_DISABLE);
 	else
 		hdd_info("fail to disable arp offload");
+	return status;
 }
 
 /**
@@ -1560,6 +1521,8 @@ hdd_suspend_wlan(void)
 
 	hdd_for_each_adapter_dev_held_safe(hdd_ctx, adapter, next_adapter,
 					   NET_DEV_HOLD_SUSPEND_WLAN) {
+		struct hdd_offload_phase phase = {};
+
 		hdd_adapter_for_each_active_link_info(adapter, link_info) {
 			if (wlan_hdd_validate_vdev_id(link_info->vdev_id))
 				continue;
@@ -1569,8 +1532,10 @@ hdd_suspend_wlan(void)
 						hdd_ctx, link_info->vdev_id);
 
 			/* Configure supported OffLoads */
-			hdd_enable_host_offloads(adapter, pmo_apps_suspend);
+			hdd_apply_host_offloads(adapter, &phase, pmo_apps_suspend);
 		}
+		if (phase.vdev)
+			hdd_objmgr_put_vdev_by_user(phase.vdev, WLAN_OSIF_POWER_ID);
 		ret = hdd_mc_suspend(adapter);
 		if (ret) {
 			hdd_err_rl("multicast offload prevented suspend: %d", ret);
@@ -1628,6 +1593,7 @@ static int hdd_resume_wlan(void)
 	/*loop through all adapters. Concurrency */
 	hdd_for_each_adapter_dev_held_safe(hdd_ctx, adapter, next_adapter,
 					   NET_DEV_HOLD_RESUME_WLAN) {
+		struct hdd_offload_phase phase = {};
 		bool has_valid_link = false;
 
 		hdd_adapter_for_each_active_link_info(adapter, link_info) {
@@ -1635,7 +1601,7 @@ static int hdd_resume_wlan(void)
 				continue;
 
 			/* Disable supported OffLoads */
-			hdd_disable_host_offloads(adapter, pmo_apps_resume);
+			hdd_apply_host_offloads(adapter, &phase, pmo_apps_resume);
 
 			if (adapter->device_mode == QDF_STA_MODE)
 				status = hdd_disable_default_pkt_filters(
@@ -1643,6 +1609,8 @@ static int hdd_resume_wlan(void)
 
 			has_valid_link = true;
 		}
+		if (phase.vdev)
+			hdd_objmgr_put_vdev_by_user(phase.vdev, WLAN_OSIF_POWER_ID);
 		hdd_mc_resume(adapter);
 		if (has_valid_link)
 			hdd_restart_tsf_sync_post_wlan_resume(adapter);

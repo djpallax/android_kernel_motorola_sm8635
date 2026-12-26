@@ -155,6 +155,7 @@ struct pmo_vdev_priv_obj {
 	qdf_runtime_lock_t dyn_arp_ns_offload_rt_lock;
 #endif
 	uint8_t bridgeaddr[QDF_MAC_ADDR_SIZE];
+	uint32_t gtk_generation;
 };
 
 #endif /* WLAN_POWER_MANAGEMENT_OFFLOAD */
