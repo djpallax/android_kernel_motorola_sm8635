@@ -115,10 +115,16 @@
 		1, \
 		"Enable APF Support")
 
+/* Bits 0..3 delegate ARP, NS, IGMP and ICMP offloads to APF. */
+#define CFG_APFV6_OFFLOAD_BITMAP CFG_INI_UINT( \
+	"gApfv6DisableOffloadBitmap", 0, 15, 15, CFG_VALUE_OR_DEFAULT, \
+	"Protocol offloads handled by APFv6")
+
 #define CFG_PMO_APF_ALL \
 	CFG(CFG_PMO_APF_ENABLE) \
 	CFG(CFG_ACTIVE_UC_APF_MODE) \
 	CFG(CFG_ACTIVE_MC_BC_APF_MODE) \
-	CFG(CFG_CONFIGURE_APF_PER_SCREEN_STATE)
+	CFG(CFG_CONFIGURE_APF_PER_SCREEN_STATE) \
+	CFG(CFG_APFV6_OFFLOAD_BITMAP)
 
 #endif /* WLAN_PMO_APF_CFG_H__ */

@@ -67,6 +67,36 @@ QDF_STATUS wmi_send_set_active_apf_mode_cmd_tlv(wmi_unified_t wmi_handle,
 	return QDF_STATUS_SUCCESS;
 }
 
+QDF_STATUS wmi_unified_send_apf_offload_bitmap(wmi_unified_t wmi,
+					      uint32_t vdev_id, uint32_t bitmap)
+{
+	wmi_bpf_set_supported_offload_bitmap_cmd_fixed_param *cmd;
+	wmi_buf_t buf;
+	QDF_STATUS status;
+
+	/* The TLV backend takes the firmware service number directly. */
+	if (wmi->target_type != WMI_TLV_TARGET ||
+	    !wmi->ops->is_service_enabled ||
+	    !wmi->ops->is_service_enabled(wmi, WMI_SERVICE_APF_DATA_OFFLOAD_SUPPORT_ENABLED))
+		return QDF_STATUS_SUCCESS;
+
+	buf = wmi_buf_alloc(wmi, sizeof(*cmd));
+	if (!buf)
+		return QDF_STATUS_E_NOMEM;
+
+	cmd = (void *)wmi_buf_data(buf);
+	WMITLV_SET_HDR(&cmd->tlv_header, WMITLV_APF_OFFLOAD_BITMAP_TAG,
+		       WMITLV_GET_STRUCT_TLVLEN(*cmd));
+	cmd->vdev_id = vdev_id;
+	cmd->ofld_bitmap = bitmap;
+	status = wmi_unified_cmd_send(wmi, buf, sizeof(*cmd),
+				      WMI_BPF_SET_SUPPORTED_OFFLOAD_BITMAP_CMDID);
+	if (QDF_IS_STATUS_ERROR(status))
+		wmi_buf_free(buf);
+
+	return status;
+}
+
 QDF_STATUS wmi_send_apf_enable_cmd_tlv(wmi_unified_t wmi_handle,
 				       uint32_t vdev_id,
 				       bool enable)

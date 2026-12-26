@@ -2012,6 +2012,9 @@ QDF_STATUS wmi_unified_unit_test_cmd(wmi_unified_t wmi_handle,
 				     struct wmi_unit_test_cmd *wmi_utest);
 
 #ifdef FEATURE_WLAN_APF
+QDF_STATUS wmi_unified_send_apf_offload_bitmap(wmi_unified_t wmi,
+					    uint32_t vdev_id, uint32_t bitmap);
+
 /**
  * wmi_unified_set_active_apf_mode_cmd() - config active APF mode in FW
  * @wmi: the WMI handle

@@ -27,6 +27,7 @@
 #include "wma.h"
 #include "wma_api.h"
 #include "cds_api.h"
+#include "cfg_ucfg_api.h"
 #include "wmi_unified_api.h"
 #include "wlan_qct_sys.h"
 #include "wni_api.h"
@@ -3172,6 +3173,18 @@ QDF_STATUS wma_post_vdev_create_setup(struct wlan_objmgr_vdev *vdev)
 	} else {
 		wma_err("Failed to get value for WNI_CFG_ENABLE_MCC_ADAPTIVE_SCHED, leaving unchanged");
 	}
+
+#if defined(FEATURE_WLAN_APF) && defined(CONFIG_CTWO_DTB) && defined(QCA_WIFI_KIWI_V2)
+	if (vdev_mlme->mgmt.generic.type == WMI_VDEV_TYPE_STA &&
+	    ucfg_pmo_is_apf_enabled(wma_handle->psoc)) {
+		ret = wmi_unified_send_apf_offload_bitmap(wma_handle->wmi_handle,
+				vdev_id, cfg_get(wma_handle->psoc,
+						 CFG_APFV6_OFFLOAD_BITMAP));
+		if (QDF_IS_STATUS_ERROR(ret))
+			wma_err("Failed to set APF offload bitmap for vdev %u: %d",
+				vdev_id, ret);
+	}
+#endif
 
 	if (vdev_mlme->mgmt.generic.type == WMI_VDEV_TYPE_STA &&
 	    ucfg_pmo_is_apf_enabled(wma_handle->psoc) &&
