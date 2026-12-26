@@ -449,7 +449,8 @@ static DEVICE_ATTR(liquid_detection_ctl, (S_IWUSR | S_IWGRP | S_IRUGO),
  * Contacts that start further inside are never touched, even if they later
  * slide into the strip, so swipes from the content area keep working.
  * Values are in touch coordinate units (ABS_MT_POSITION_X range).
- * Write "<left> <right>" (0 0 disables, the default); read returns
+ * Write "<left> <right>" (0 0 disables, the default; contacts already
+ * suppressed stay suppressed until they lift); read returns
  * "<left> <right> <max_x>" (max_x is -1 until the first touch).
  */
 #define TS_MMI_EDGE_REJECT_SLOTS 32
@@ -472,7 +473,9 @@ static bool ts_mmi_edge_reject(struct touch_event_data *tev,
 		edge_reject_max_x = max_x;
 		if (!edge_reject_left && !edge_reject_right)
 			return false;
-		if ((edge_reject_left && tev->x < edge_reject_left) ||
+		if ((edge_reject_left && max_x > 0 &&
+		     edge_reject_left < (unsigned int)max_x &&
+		     tev->x < edge_reject_left) ||
 		    (edge_reject_right && max_x > 0 &&
 		     tev->x > max_x - (int)edge_reject_right)) {
 			set_bit(tev->id, edge_reject_slot);
@@ -498,10 +501,12 @@ static ssize_t edge_reject_store(struct device *dev,
 
 	if (sscanf(buf, "%u %u", &left, &right) != 2)
 		return -EINVAL;
+	if (edge_reject_max_x > 0 &&
+	    (left >= (unsigned int)edge_reject_max_x ||
+	     right >= (unsigned int)edge_reject_max_x))
+		return -EINVAL;
 	edge_reject_left = left;
 	edge_reject_right = right;
-	if (!left && !right)
-		bitmap_zero(edge_reject_slot, TS_MMI_EDGE_REJECT_SLOTS);
 	dev_info(dev, "edge_reject: left %u right %u\n", left, right);
 	return size;
 }
