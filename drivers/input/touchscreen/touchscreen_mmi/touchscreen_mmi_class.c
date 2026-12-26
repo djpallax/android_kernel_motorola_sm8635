@@ -441,7 +441,75 @@ static ssize_t liquid_detection_ctl_store(struct device *dev,
 static DEVICE_ATTR(liquid_detection_ctl, (S_IWUSR | S_IWGRP | S_IRUGO),
 	liquid_detection_ctl_show, liquid_detection_ctl_store);
 
+/*
+ * Edge touch rejection for curved panels.
+ *
+ * Contacts whose first sample (PRESS) lands inside a strip along the left or
+ * right edge are not reported, and stay suppressed until that finger lifts.
+ * Contacts that start further inside are never touched, even if they later
+ * slide into the strip, so swipes from the content area keep working.
+ * Values are in touch coordinate units (ABS_MT_POSITION_X range).
+ * Write "<left> <right>" (0 0 disables, the default); read returns
+ * "<left> <right> <max_x>" (max_x is -1 until the first touch).
+ */
+#define TS_MMI_EDGE_REJECT_SLOTS 32
+static unsigned int edge_reject_left;
+static unsigned int edge_reject_right;
+static int edge_reject_max_x = -1;
+static DECLARE_BITMAP(edge_reject_slot, TS_MMI_EDGE_REJECT_SLOTS);
+
+static bool ts_mmi_edge_reject(struct touch_event_data *tev,
+			struct input_dev *input_dev)
+{
+	int max_x;
+
+	if (tev->id < 0 || tev->id >= TS_MMI_EDGE_REJECT_SLOTS)
+		return false;
+
+	if (tev->type == TS_COORDINATE_ACTION_PRESS) {
+		clear_bit(tev->id, edge_reject_slot);
+		max_x = input_abs_get_max(input_dev, ABS_MT_POSITION_X);
+		edge_reject_max_x = max_x;
+		if (!edge_reject_left && !edge_reject_right)
+			return false;
+		if ((edge_reject_left && tev->x < edge_reject_left) ||
+		    (edge_reject_right && max_x > 0 &&
+		     tev->x > max_x - (int)edge_reject_right)) {
+			set_bit(tev->id, edge_reject_slot);
+			return true;
+		}
+		return false;
+	}
+
+	return test_bit(tev->id, edge_reject_slot);
+}
+
+static ssize_t edge_reject_show(struct device *dev,
+			struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%u %u %d\n",
+			edge_reject_left, edge_reject_right, edge_reject_max_x);
+}
+
+static ssize_t edge_reject_store(struct device *dev,
+			struct device_attribute *attr, const char *buf, size_t size)
+{
+	unsigned int left, right;
+
+	if (sscanf(buf, "%u %u", &left, &right) != 2)
+		return -EINVAL;
+	edge_reject_left = left;
+	edge_reject_right = right;
+	if (!left && !right)
+		bitmap_zero(edge_reject_slot, TS_MMI_EDGE_REJECT_SLOTS);
+	dev_info(dev, "edge_reject: left %u right %u\n", left, right);
+	return size;
+}
+static DEVICE_ATTR(edge_reject, (S_IWUSR | S_IWGRP | S_IRUGO),
+	edge_reject_show, edge_reject_store);
+
 static struct attribute *sysfs_class_attrs[] = {
+	&dev_attr_edge_reject.attr,
 	&dev_attr_path.attr,
 	&dev_attr_vendor.attr,
 	&dev_attr_productinfo.attr,
@@ -815,6 +883,16 @@ static int ts_mmi_clip_event_handler(struct device *parent,
 	struct ts_mmi_dev *touch_cdev = ts_mmi_dev_to_cdev(parent);
 	bool inside;
 
+	if (ts_mmi_edge_reject(tev, input_dev)) {
+		/* never reported: FORCE_LIFT keeps it out of BTN_TOUCH in the vendor driver */
+		tev->type = TS_COORDINATE_ACTION_FORCE_LIFT;
+		tev->skip_report = true;
+		return 0;
+	}
+
+	if (!touch_cdev->pdata.clip_area_ctrl)
+		return 0;
+
 	inside = (tev->x >= touch_cdev->clip.xUL) && (tev->x <= touch_cdev->clip.xBR) &&
 		 (tev->y >= touch_cdev->clip.yUL) && (tev->y <= touch_cdev->clip.yBR);
 
@@ -984,10 +1062,8 @@ int ts_mmi_dev_register(struct device *parent,
 		}
 	}
 
-	if (touch_cdev->pdata.clip_area_ctrl) {
-		/* export report touch event function to vendor */
-		touch_cdev->mdata->exports.clip_touch_event = ts_mmi_clip_event_handler;
-	}
+	/* export report touch event function to vendor (clip area and edge rejection) */
+	touch_cdev->mdata->exports.clip_touch_event = ts_mmi_clip_event_handler;
 
 	dev_info(DEV_TS, "Registered touchscreen device: %s.\n", class_fname);
 
