@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+CONFIG_MOT_OIS_EARLY_UPGRADE_FW := y
+ccflags-y += -DCONFIG_MOT_OIS_EARLY_UPGRADE_FW=1

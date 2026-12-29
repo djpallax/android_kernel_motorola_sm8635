@@ -4,6 +4,7 @@
  * Copyright (c) 2022-2025 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
+#include <linux/align.h>
 #include <linux/module.h>
 #include <linux/firmware.h>
 
@@ -1545,6 +1546,14 @@ static int cam_ois_pkt_parse(struct cam_ois_ctrl_t *o_ctrl, void *arg)
 	case MOT_CAM_OIS_PACKET_OPCODE_OIS_FW_UPGRADE:
 	{
 		CAM_INFO(CAM_OIS, "MOT_CAM_OIS_PACKET_OPCODE_OIS_FW_UPGRADE");
+		if (o_ctrl->io_master_info.master_type != CCI_MASTER) {
+			rc = -EOPNOTSUPP;
+			goto end;
+		}
+		if (!IS_ALIGNED(csl_packet->cmd_buf_offset, sizeof(uint32_t))) {
+			rc = -EINVAL;
+			goto end;
+		}
 		offset = (uint32_t *)&csl_packet->payload;
 		offset += (csl_packet->cmd_buf_offset / sizeof(uint32_t));
 		cmd_desc = (struct cam_cmd_buf_desc *)(offset);
@@ -1557,38 +1566,38 @@ static int cam_ois_pkt_parse(struct cam_ois_ctrl_t *o_ctrl, void *arg)
 			if (!total_cmd_buf_in_bytes)
 				continue;
 
+			rc = cam_packet_util_validate_cmd_desc(&cmd_desc[i]);
+			if (rc)
+				goto end;
+
 			rc = cam_mem_get_cpu_buf(cmd_desc[i].mem_handle,
 				&generic_ptr, &len_of_buff);
 			if (rc < 0) {
 				CAM_ERR(CAM_OIS, "Failed to get cpu buf : 0x%x",
 					cmd_desc[i].mem_handle);
-				return rc;
-			}
-			cmd_buf = (uint32_t *)generic_ptr;
-			if (!cmd_buf) {
-				CAM_ERR(CAM_OIS, "invalid cmd buf");
-				return -EINVAL;
+				goto end;
 			}
 
-			if ((len_of_buff < sizeof(struct common_header)) ||
-				(cmd_desc[i].offset > (len_of_buff -
-				sizeof(struct common_header)))) {
-				CAM_ERR(CAM_OIS, "Invalid length for sensor cmd");
-				return -EINVAL;
+			if (!generic_ptr ||
+				!IS_ALIGNED(cmd_desc[i].offset, sizeof(uint32_t)) ||
+				cmd_desc[i].offset > len_of_buff ||
+				total_cmd_buf_in_bytes > len_of_buff - cmd_desc[i].offset ||
+				total_cmd_buf_in_bytes < sizeof(struct common_header)) {
+				CAM_ERR(CAM_OIS, "Invalid OIS upgrade command buffer");
+				rc = -EINVAL;
+				goto put_upgrade_cmd;
 			}
-			remain_len = len_of_buff - cmd_desc[i].offset;
-			cmd_buf += cmd_desc[i].offset / sizeof(uint32_t);
+
+			cmd_buf = (uint32_t *)(generic_ptr + cmd_desc[i].offset);
 			cmm_hdr = (struct common_header *)cmd_buf;
 
 			switch (cmm_hdr->cmd_type) {
 			case CAMERA_SENSOR_CMD_TYPE_I2C_INFO:
-			CAM_INFO(CAM_OIS, "CAMERA_SENSOR_CMD_TYPE_I2C_INFO");
+				CAM_INFO(CAM_OIS, "CAMERA_SENSOR_CMD_TYPE_I2C_INFO");
 				rc = cam_ois_slaveInfo_pkt_parser(
-					o_ctrl, cmd_buf, remain_len);
-				if (rc < 0) {
+					o_ctrl, cmd_buf, total_cmd_buf_in_bytes);
+				if (rc < 0)
 					CAM_ERR(CAM_OIS, "Failed in parsing slave info");
-					return rc;
-				}
 				break;
 			case CAMERA_SENSOR_CMD_TYPE_PWR_UP:
 			case CAMERA_SENSOR_CMD_TYPE_PWR_DOWN:
@@ -1596,24 +1605,25 @@ static int cam_ois_pkt_parse(struct cam_ois_ctrl_t *o_ctrl, void *arg)
 				rc = cam_sensor_update_power_settings(
 					cmd_buf,
 					total_cmd_buf_in_bytes,
-					power_info, remain_len);
-				if (rc) {
+					power_info, total_cmd_buf_in_bytes);
+				if (rc)
 					CAM_ERR(CAM_OIS, "Failed: parse power settings");
-					return rc;
-				}
 				break;
 			default:
 				CAM_INFO(CAM_OIS, "default cmd %d", cmm_hdr->cmd_type);
 				break;
 			}
+put_upgrade_cmd:
 			cam_mem_put_cpu_buf(cmd_desc[i].mem_handle);
+			if (rc)
+				goto end;
 		}
 
 		if (o_ctrl->cam_ois_state != CAM_OIS_CONFIG) {
 			rc = cam_ois_power_up(o_ctrl);
 			if (rc) {
 				CAM_ERR(CAM_OIS, " OIS Power up failed");
-				return rc;
+				goto end;
 			}
 			o_ctrl->cam_ois_state = CAM_OIS_CONFIG;
 		}

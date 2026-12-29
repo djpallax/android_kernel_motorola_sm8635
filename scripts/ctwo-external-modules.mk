@@ -183,6 +183,7 @@ b2-ubwcp: check-inputs
 b2-camera: mmrm synx securemsm
 	+$(MAKE) -C $(KERNEL_SRC) $(KBUILD_ARGS) M=$(VENDOR)/camera-kernel \
 	  CAMERA_KERNEL_ROOT=$(KERNEL_SRC)/$(VENDOR)/camera-kernel KERNEL_ROOT=$(KERNEL_SRC) MODNAME=camera TARGET_SYNX_ENABLE=y BOARD_PLATFORM=pineapple \
+	  KBUILD_EXTRA_CONFIGS=$(KERNEL_SRC)/$(VENDOR)/camera-kernel/config/ctwo-ois.mk \
 	  'KBUILD_EXTRA_SYMBOLS=$(KERNEL_OUT)/$(VENDOR)/mmrm-driver/Module.symvers $(KERNEL_OUT)/$(VENDOR)/synx-kernel/Module.symvers $(KERNEL_OUT)/$(VENDOR)/securemsm-kernel/Module.symvers' modules
 
 .PHONY: b2-display
