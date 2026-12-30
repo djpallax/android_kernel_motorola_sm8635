@@ -10,6 +10,7 @@
 #include <linux/ratelimit.h>
 
 #include "cam_io_util.h"
+#include "cam_trace.h"
 #include "cam_irq_controller.h"
 #include "cam_debug_util.h"
 #include "cam_common_util.h"
@@ -923,6 +924,8 @@ static void __cam_irq_controller_read_registers(struct cam_irq_controller *contr
 
 		controller->irq_status_arr[i] = cam_io_r(controller->mem_base +
 			irq_register->status_reg_offset);
+		trace_cam_irq_status_read(controller->name, irq_register->status_reg_offset,
+			controller->irq_status_arr[i], irq_register->aggr_mask);
 
 		CAM_DBG(CAM_IRQ_CTRL, "(%s) Read irq status%d (0x%x) = 0x%x", controller->name, i,
 			controller->irq_register_arr[i].status_reg_offset,

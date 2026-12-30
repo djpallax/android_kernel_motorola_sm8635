@@ -30,7 +30,6 @@
 #include "cam_common_util.h"
 #include "cam_compat.h"
 
-static const char drv_name[] = "vfe_bus";
 
 #define CAM_VFE_BUS_VER3_IRQ_REG0                0
 #define CAM_VFE_BUS_VER3_IRQ_REG1                1
@@ -4742,6 +4741,7 @@ int cam_vfe_bus_ver3_init(
 	struct cam_vfe_bus              *vfe_bus_local;
 	struct cam_vfe_bus_ver3_hw_info *ver3_hw_info = bus_hw_info;
 	struct cam_vfe_soc_private      *soc_private = NULL;
+	char irq_name[16];
 
 	CAM_DBG(CAM_ISP, "Enter");
 
@@ -4842,7 +4842,8 @@ int cam_vfe_bus_ver3_init(
 
 	mutex_init(&bus_priv->common_data.bus_mutex);
 
-	rc = cam_irq_controller_init(drv_name, bus_priv->common_data.mem_base,
+	snprintf(irq_name, sizeof(irq_name), "vfe%u_bus", hw_intf->hw_idx);
+	rc = cam_irq_controller_init(irq_name, bus_priv->common_data.mem_base,
 		&ver3_hw_info->common_reg.irq_reg_info,
 		&bus_priv->common_data.bus_irq_controller);
 	if (rc) {

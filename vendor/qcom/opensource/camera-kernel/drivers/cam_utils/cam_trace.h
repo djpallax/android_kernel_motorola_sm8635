@@ -15,6 +15,7 @@
 #define TRACE_INCLUDE_FILE ./cam_trace
 
 #include <linux/tracepoint.h>
+#include <linux/timekeeping.h>
 #include <media/cam_req_mgr.h>
 #include "cam_req_mgr_core.h"
 #include "cam_req_mgr_interface.h"
@@ -68,6 +69,29 @@ TRACE_EVENT(cam_isp_activated_irq,
 			__entry->ctx, __entry->state, __entry->substate,
 			__entry->event, __entry->ts, __entry->link_hdl
 	)
+);
+
+/* Sample the existing status read before clear, subscription masks and callbacks. */
+TRACE_EVENT(cam_irq_status_read,
+	TP_PROTO(const char *controller, u32 offset, u32 status, u32 mask),
+	TP_ARGS(controller, offset, status, mask),
+	TP_STRUCT__entry(
+		__string(controller, controller)
+		__field(u32, offset)
+		__field(u32, status)
+		__field(u32, mask)
+		__field(u64, boot_ns)
+	),
+	TP_fast_assign(
+		__entry->boot_ns = ktime_get_boottime_ns();
+		__assign_str(controller, controller);
+		__entry->offset = offset;
+		__entry->status = status;
+		__entry->mask = mask;
+	),
+	TP_printk("%s offset=%#x raw=%#x enabled=%#x boot_ns=%llu",
+		__get_str(controller), __entry->offset, __entry->status,
+		__entry->mask, __entry->boot_ns)
 );
 
 TRACE_EVENT(cam_log_event,
