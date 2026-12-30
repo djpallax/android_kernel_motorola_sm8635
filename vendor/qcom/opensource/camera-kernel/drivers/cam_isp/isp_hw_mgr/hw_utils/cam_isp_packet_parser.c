@@ -961,6 +961,7 @@ static int cam_isp_add_io_buffers_util(
 	bus_port_update.image_buf = io_addr;
 	bus_port_update.num_buf   = plane_id;
 	bus_port_update.io_cfg    = io_cfg;
+	bus_port_update.request_id = buf_info->prepare->packet->header.request_id;
 	bus_port_update.frame_header = 0;
 	bus_port_update.fh_enabled = false;
 

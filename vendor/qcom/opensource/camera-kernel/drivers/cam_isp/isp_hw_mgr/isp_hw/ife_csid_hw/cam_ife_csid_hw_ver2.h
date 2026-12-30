@@ -343,6 +343,7 @@ struct cam_ife_csid_ver2_path_cfg {
 	bool                                 csid_out_unpack_msb;
 	bool                                 handle_camif_irq;
 	bool                                 ts_comb_vcdt_en;
+	u32                                  fifo_faults_logged;
 };
 
 struct cam_ife_csid_ver2_top_reg_info {

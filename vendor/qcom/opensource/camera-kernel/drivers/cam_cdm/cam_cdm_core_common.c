@@ -237,12 +237,12 @@ void cam_cdm_notify_clients(struct cam_hw_info *cdm_hw,
 		cam_cdm_get_client_refcount(client);
 		mutex_lock(&client->lock);
 		if (client->data.cam_cdm_callback) {
-			CAM_DBG(CAM_CDM, "Calling client=%s cb cookie=%d",
+			CAM_DBG(CAM_CDM, "Calling client=%s cb cookie=%llu",
 				client->data.identifier, node->cookie);
 			client->data.cam_cdm_callback(node->client_hdl,
 				node->userdata, CAM_CDM_CB_STATUS_BL_SUCCESS,
 				(void *)(&node->cookie));
-			CAM_DBG(CAM_CDM, "Exit client cb cookie=%d",
+			CAM_DBG(CAM_CDM, "Exit client cb cookie=%llu",
 				node->cookie);
 		} else {
 			CAM_ERR(CAM_CDM, "No cb registered for client hdl=%x",

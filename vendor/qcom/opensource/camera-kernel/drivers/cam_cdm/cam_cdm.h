@@ -493,7 +493,7 @@ struct cam_cdm_bl_cb_request_entry {
 	enum cam_cdm_bl_cb_type request_type;
 	uint32_t client_hdl;
 	void *userdata;
-	uint32_t cookie;
+	uint64_t cookie;
 	struct list_head entry;
 };
 

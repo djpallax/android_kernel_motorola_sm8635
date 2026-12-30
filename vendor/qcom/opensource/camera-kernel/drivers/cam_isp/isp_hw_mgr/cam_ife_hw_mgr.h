@@ -391,6 +391,7 @@ struct cam_ife_hw_mgr_ctx {
 	uint32_t                                   eof_cnt[CAM_IFE_HW_NUM_MAX];
 	atomic_t                                   overflow_pending;
 	atomic_t                                   cdm_done;
+	unsigned long                              first_rup_logged;
 	uint64_t                                   last_cdm_done_req;
 	struct completion                          config_done_complete;
 	uint32_t                                   hw_version;

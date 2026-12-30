@@ -7,6 +7,7 @@
 #include <linux/align.h>
 #include <linux/module.h>
 #include <linux/firmware.h>
+#include <linux/ratelimit.h>
 
 #include "cam_sensor_cmn_header.h"
 #include "cam_ois_core.h"
@@ -1214,6 +1215,12 @@ static int cam_ois_pkt_parse(struct cam_ois_ctrl_t *o_ctrl, void *arg)
 		(struct cam_ois_soc_private *)o_ctrl->soc_info.soc_private;
 	struct cam_sensor_power_ctrl_t  *power_info = &soc_private->power_info;
 
+#ifdef CONFIG_MOT_OIS_EARLY_UPGRADE_FW
+	static DEFINE_RATELIMIT_STATE(upgrade_log, DEFAULT_RATELIMIT_INTERVAL,
+				      DEFAULT_RATELIMIT_BURST);
+	const char *upgrade_stage = NULL;
+#endif
+
 	ioctl_ctrl = (struct cam_control *)arg;
 	if (copy_from_user(&dev_config,
 		u64_to_user_ptr(ioctl_ctrl->handle),
@@ -1545,6 +1552,7 @@ static int cam_ois_pkt_parse(struct cam_ois_ctrl_t *o_ctrl, void *arg)
 #ifdef CONFIG_MOT_OIS_EARLY_UPGRADE_FW
 	case MOT_CAM_OIS_PACKET_OPCODE_OIS_FW_UPGRADE:
 	{
+		upgrade_stage = "validate";
 		CAM_INFO(CAM_OIS, "MOT_CAM_OIS_PACKET_OPCODE_OIS_FW_UPGRADE");
 		if (o_ctrl->io_master_info.master_type != CCI_MASTER) {
 			rc = -EOPNOTSUPP;
@@ -1619,6 +1627,7 @@ put_upgrade_cmd:
 				goto end;
 		}
 
+		upgrade_stage = "power_up";
 		if (o_ctrl->cam_ois_state != CAM_OIS_CONFIG) {
 			rc = cam_ois_power_up(o_ctrl);
 			if (rc) {
@@ -1629,7 +1638,9 @@ put_upgrade_cmd:
 		}
 
 		CAM_INFO(CAM_OIS, "ois_fw_flag %d", o_ctrl->ois_fw_flag);
+		upgrade_stage = "skipped";
 		if (o_ctrl->ois_fw_flag == MOT_OIS_FW_DL_EARLY_FLAG) {
+			upgrade_stage = "download";
 			CAM_INFO(CAM_OIS, "OIS early fw update enabled");
 			rc = mot_ois_fw_prog_download(o_ctrl);
 		}
@@ -1902,6 +1913,12 @@ pwr_dwn:
 	cam_ois_power_down(o_ctrl);
 #endif
 end:
+#ifdef CONFIG_MOT_OIS_EARLY_UPGRADE_FW
+	if (upgrade_stage && __ratelimit(&upgrade_log))
+		CAM_INFO(CAM_OIS, "OIS:%u opcode=%u req=%llu stage=%s flag=%u rc=%d",
+			 o_ctrl->soc_info.index, MOT_CAM_OIS_PACKET_OPCODE_OIS_FW_UPGRADE,
+			 csl_packet->header.request_id, upgrade_stage, o_ctrl->ois_fw_flag, rc);
+#endif
 	cam_common_mem_free(csl_packet);
 put_ref:
 	cam_mem_put_cpu_buf(dev_config.packet_handle);

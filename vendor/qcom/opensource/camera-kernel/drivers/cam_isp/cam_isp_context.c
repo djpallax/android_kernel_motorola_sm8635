@@ -583,7 +583,7 @@ static void __cam_isp_ctx_dump_frame_timing_record(
 	index = oldest_entry;
 	for (i = 0; i < num_entries; i++) {
 		CAM_INFO(CAM_ISP,
-			"Index: %u SOF_TS: %llu.%llu EPOCH_TS: %llu.%llu EOF_TS: %llu.%llu SEC_SOF: %llu.%llu",
+			"Index: %u SOF_TS: %llu.%06llu EPOCH_TS: %llu.%06llu EOF_TS: %llu.%06llu SEC_SOF: %llu.%06llu",
 			index,
 			ctx_isp->dbg_monitors.frame_monitor[index].sof_ts.tv_sec,
 			ctx_isp->dbg_monitors.frame_monitor[index].sof_ts.tv_nsec / NSEC_PER_USEC,
@@ -1461,7 +1461,7 @@ static int __cam_isp_ctx_get_cdm_done_timestamp(struct cam_context *ctx,
 	time64_to_tm(isp_hw_cmd_args.cdm_done_ts.tv_sec, 0, &ts);
 	CAM_DBG(CAM_ISP,
 		"last_cdm_done req: %llu ctx: %u link: 0x%x time[%d-%d %d:%d:%d.%lld]",
-		last_cdm_done_req, ctx->ctx_id, ctx->link_hdl,
+		*last_cdm_done_req, ctx->ctx_id, ctx->link_hdl,
 		ts.tm_mon + 1, ts.tm_mday, ts.tm_hour, ts.tm_min, ts.tm_sec,
 		isp_hw_cmd_args.cdm_done_ts.tv_nsec / 1000000);
 
@@ -4148,6 +4148,8 @@ end:
 static int __cam_isp_ctx_handle_error(struct cam_isp_context *ctx_isp,
 	void *evt_data)
 {
+	static DEFINE_RATELIMIT_STATE(fault_log, DEFAULT_RATELIMIT_INTERVAL,
+				      DEFAULT_RATELIMIT_BURST);
 	int                              rc = 0;
 	enum cam_req_mgr_device_error    error;
 	uint32_t                         i = 0;
@@ -4167,8 +4169,23 @@ static int __cam_isp_ctx_handle_error(struct cam_isp_context *ctx_isp,
 	struct cam_isp_hw_error_event_data  *error_event_data =
 			(struct cam_isp_hw_error_event_data *)evt_data;
 
+	bool log_fault;
+
 	CAM_DBG(CAM_ISP, "Enter HW error_type = %d, ctx:%u on link 0x%x",
 		error_event_data->error_type, ctx->ctx_id, ctx->link_hdl);
+
+	log_fault = (error_event_data->error_type & (CAM_ISP_HW_ERROR_VIOLATION |
+	     CAM_ISP_HW_ERROR_HWPD_VIOLATION | CAM_ISP_HW_ERROR_BUSIF_OVERFLOW |
+	     CAM_ISP_HW_ERROR_CSID_OUTPUT_FIFO_OVERFLOW |
+	     CAM_ISP_HW_ERROR_CSID_LANE_FIFO_OVERFLOW)) &&
+		__ratelimit(&fault_log);
+
+	if (log_fault)
+		CAM_ERR(CAM_ISP,
+			"ISP ctx=%u link=0x%x error=0x%x frame=%llu last_applied_req=%lld sof_ns=%llu",
+			ctx->ctx_id, ctx->link_hdl, error_event_data->error_type,
+			ctx_isp->frame_id, ctx_isp->last_applied_req_id,
+			ctx_isp->sof_timestamp_val);
 
 	if (error_event_data->try_internal_recovery) {
 		rc = __cam_isp_ctx_trigger_error_req_reapply(error_event_data->error_type, ctx_isp);
@@ -4207,6 +4224,12 @@ static int __cam_isp_ctx_handle_error(struct cam_isp_context *ctx_isp,
 		req_to_dump = list_first_entry(&ctx->active_req_list,
 			struct cam_ctx_request, list);
 	}
+
+	if (log_fault)
+		CAM_INFO(CAM_ISP, "fault ctx=%u link=%#x frame=%llu %s_req=%llu applied_req=%lld",
+			ctx->ctx_id, ctx->link_hdl, ctx_isp->frame_id,
+			list_empty(&ctx->active_req_list) ? "wait" : "active",
+			req_to_dump->request_id, ctx_isp->last_applied_req_id);
 
 	req_isp = (struct cam_isp_ctx_req *) req_to_dump->req_priv;
 
@@ -6998,6 +7021,34 @@ static int __cam_isp_ctx_release_dev_in_top_state(struct cam_context *ctx,
 	return rc;
 }
 
+/* Record the validated first packet before publication to the request lists. */
+static void cam_isp_ctx_log_first_geometry(const struct cam_context *ctx,
+	const struct cam_packet *packet)
+{
+	const struct cam_buf_io_cfg *io;
+	u32 i, plane;
+
+	if (packet->header.request_id != 1)
+		return;
+
+	io = (const void *)((const u8 *)packet->payload + packet->io_configs_offset);
+	for (i = 0; i < packet->num_io_configs; i++) {
+		if (io[i].direction != CAM_BUF_OUTPUT)
+			continue;
+		for (plane = 0; plane < CAM_PACKET_MAX_PLANES; plane++) {
+			const struct cam_plane_cfg *p = &io[i].planes[plane];
+
+			if (!io[i].mem_handle[plane])
+				break;
+			CAM_INFO(CAM_ISP,
+				"prepared packet ctx=%u link=%#x req=%llu res=%#x plane=%u fmt=%#x size=%ux%u stride=%u slice=%u",
+				ctx->ctx_id, ctx->link_hdl, packet->header.request_id,
+				io[i].resource_type, plane, io[i].format, p->width,
+				p->height, p->plane_stride, p->slice_height);
+		}
+	}
+}
+
 static int __cam_isp_ctx_config_dev_in_top_state(
 	struct cam_context *ctx, struct cam_config_dev_cmd *cmd)
 {
@@ -7103,6 +7154,7 @@ static int __cam_isp_ctx_config_dev_in_top_state(
 		goto free_req_and_buf_tracker_list;
 	}
 
+	cam_isp_ctx_log_first_geometry(ctx, packet);
 	hw_update_data = cfg.priv;
 	req_isp->num_cfg = cfg.num_hw_update_entries;
 	req_isp->num_fence_map_out = cfg.num_out_map_entries;

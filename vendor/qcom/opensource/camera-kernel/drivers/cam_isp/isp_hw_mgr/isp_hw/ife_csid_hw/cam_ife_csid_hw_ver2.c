@@ -5,7 +5,9 @@
  */
 
 #include <linux/iopoll.h>
+#include <linux/of.h>
 #include <linux/slab.h>
+#include <linux/timekeeping.h>
 
 #include <media/cam_isp.h>
 #include <media/cam_defs.h>
@@ -552,6 +554,40 @@ static int cam_ife_csid_ver2_handle_path_irq(
 	return (rc == IRQ_HANDLED) ? 0 : -EINVAL;
 }
 
+static void cam_ife_csid_ver2_log_fifo_fault(struct cam_ife_csid_ver2_hw *csid_hw,
+					     struct cam_isp_resource_node *res, u32 status)
+{
+	struct cam_ife_csid_ver2_path_cfg *path_cfg = res->res_priv;
+	struct cam_hw_soc_info *soc = &csid_hw->hw_info->soc_info;
+	const struct cam_ife_csid_ver2_reg_info *regs = csid_hw->core_info->csid_reg;
+	const struct cam_ife_csid_ver2_path_reg_info *path = regs->path_reg[res->res_id];
+	void __iomem *base = soc->reg_map[CAM_IFE_CSID_CLC_MEM_BASE_ID].mem_base;
+	u32 faults = status & (IFE_CSID_VER2_PATH_ERROR_FIFO_OVERFLOW |
+			       IFE_CSID_VER2_PATH_RECOVERY_OVERFLOW);
+	u32 frame_id = 0;
+	u64 fault_ns;
+
+	if (!(faults & ~path_cfg->fifo_faults_logged) ||
+	    !of_device_is_compatible(soc->dev->of_node, "qcom,csid860"))
+		return;
+
+	path_cfg->fifo_faults_logged |= faults;
+	fault_ns = ktime_get_boottime_ns();
+	if (path->path_frame_id)
+		frame_id = cam_io_r(base + path->path_frame_id);
+
+	CAM_ERR(CAM_ISP,
+		"CSID:%u %s fault_ns=%llu status=0x%x frame_id=0x%x decode=%u in_fmt=0x%x out_fmt=0x%x path=%ux%u",
+		csid_hw->hw_intf->hw_idx, res->res_name, fault_ns, status, frame_id,
+		path_cfg->frame_id_dec_en, path_cfg->in_format[0], path_cfg->out_format,
+		path_cfg->width, path_cfg->height);
+	CAM_ERR(CAM_ISP, "CSID:%u %s cfg0=0x%x measure_cfg=0x%x expected=0x%x measured=0x%x",
+		csid_hw->hw_intf->hw_idx, res->res_name, cam_io_r(base + path->cfg0_addr),
+		cam_io_r(base + path->format_measure_cfg0_addr),
+		cam_io_r(base + path->format_measure_cfg1_addr),
+		cam_io_r(base + path->format_measure0_addr));
+}
+
 static int cam_ife_csid_ver2_path_err_top_half(
 	uint32_t                                   evt_id,
 	struct cam_irq_th_payload                 *th_payload)
@@ -574,6 +610,8 @@ static int cam_ife_csid_ver2_path_err_top_half(
 	hw_info = (struct cam_hw_info *)res->hw_intf->hw_priv;
 	csid_hw = (struct cam_ife_csid_ver2_hw *)hw_info->core_info;
 	path_cfg = (struct cam_ife_csid_ver2_path_cfg *)res->res_priv;
+
+	cam_ife_csid_ver2_log_fifo_fault(csid_hw, res, th_payload->evt_status_arr[0]);
 
 	rc  = cam_ife_csid_ver2_get_evt_payload(csid_hw, &evt_payload,
 			&csid_hw->path_free_payload_list,
@@ -4114,6 +4152,7 @@ static int cam_ife_csid_ver2_path_irq_subscribe(
 		goto unreg_path;
 	}
 
+	path_cfg->fifo_faults_logged = 0;
 	path_cfg->err_irq_handle = cam_irq_controller_subscribe_irq(
 			csid_hw->path_irq_controller[res->res_id],
 			CAM_IRQ_PRIORITY_0,

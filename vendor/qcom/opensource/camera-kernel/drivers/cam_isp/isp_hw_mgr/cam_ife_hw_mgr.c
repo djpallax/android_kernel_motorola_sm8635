@@ -5210,6 +5210,9 @@ void cam_ife_cam_cdm_callback(uint32_t handle, void *userdata,
 
 	if (status == CAM_CDM_CB_STATUS_BL_SUCCESS) {
 		req_id = *(uint64_t *)cookie;
+		if (req_id <= 3)
+			CAM_INFO(CAM_ISP, "CDM BL done hw_ctx=%u handle=%#x req=%llu boot_ns=%llu",
+				ctx->ctx_index, handle, req_id, ktime_get_boottime_ns());
 		complete_all(&ctx->config_done_complete);
 		atomic_set(&ctx->cdm_done, 1);
 		ctx->last_cdm_done_req = req_id;
@@ -5227,7 +5230,7 @@ void cam_ife_cam_cdm_callback(uint32_t handle, void *userdata,
 			}
 		}
 		CAM_DBG(CAM_ISP,
-			"CDM hdl=0x%x, udata=%pK, status=%d, cookie=%u ctx_index=%u cdm_req=%llu",
+			"CDM hdl=0x%x, udata=%pK, status=%d, cookie=%llu ctx_index=%u cdm_req=%llu",
 			 handle, userdata, status, req_id, ctx->ctx_index,
 			 ctx->cdm_userdata.request_id);
 	} else if (status == CAM_CDM_CB_STATUS_PAGEFAULT) {
@@ -7425,6 +7428,11 @@ skip_bw_clk_update:
 
 		CAM_DBG(CAM_ISP, "Submit to CDM, ctx_idx=%u", ctx->ctx_index);
 		atomic_set(&ctx->cdm_done, 0);
+		if (cfg->request_id <= 3)
+			CAM_INFO(CAM_ISP,
+				"CDM submit hw_ctx=%u handle=%#x req=%llu init=%u commands=%u boot_ns=%llu",
+				ctx->ctx_index, ctx->cdm_handle, cfg->request_id,
+				cfg->init_packet, cdm_cmd->cmd_arrary_count, ktime_get_boottime_ns());
 		rc = cam_cdm_submit_bls(ctx->cdm_handle, cdm_cmd);
 		if (rc) {
 			CAM_ERR(CAM_ISP,
@@ -8113,6 +8121,8 @@ static int cam_ife_mgr_start_hw(void *hw_mgr_priv, void *start_hw_args)
 
 	/* update Bandwidth should be done at the hw layer */
 
+	clear_bit(0, &ctx->first_rup_logged);
+	clear_bit(1, &ctx->first_rup_logged);
 	cam_tasklet_start(ctx->common.tasklet_info);
 
 	if (ctx->flags.init_done && start_isp->start_only) {
@@ -15210,6 +15220,12 @@ static int cam_ife_hw_mgr_handle_csid_rup(
 	case CAM_IFE_PIX_PATH_RES_RDI_3:
 	case CAM_IFE_PIX_PATH_RES_RDI_4:
 	case CAM_IFE_PIX_PATH_RES_PPP:
+		if (event_info->res_id == CAM_IFE_PIX_PATH_RES_IPP &&
+		    !test_and_set_bit(0, &ife_hw_mgr_ctx->first_rup_logged))
+			CAM_INFO(CAM_ISP,
+				"first CSID RUP hw_ctx=%u index=%u res=%#x boot_ns=%llu",
+				ife_hw_mgr_ctx->ctx_index, event_info->hw_idx,
+				event_info->res_id, ktime_get_boottime_ns());
 		if (atomic_read(&ife_hw_mgr_ctx->overflow_pending))
 			break;
 		ife_hwr_irq_rup_cb(ife_hw_mgr_ctx->common.cb_priv,
@@ -15642,6 +15658,12 @@ static int cam_ife_hw_mgr_handle_hw_rup(
 			ife_hw_mgr_ctx->left_hw_idx))
 			break;
 
+		if (event_info->res_id == CAM_ISP_HW_VFE_IN_CAMIF &&
+		    !test_and_set_bit(1, &ife_hw_mgr_ctx->first_rup_logged))
+			CAM_INFO(CAM_ISP,
+				"first VFE RUP hw_ctx=%u index=%u res=%#x boot_ns=%llu",
+				ife_hw_mgr_ctx->ctx_index, event_info->hw_idx,
+				event_info->res_id, ktime_get_boottime_ns());
 		if (atomic_read(&ife_hw_mgr_ctx->overflow_pending))
 			break;
 		ife_hwr_irq_rup_cb(ife_hw_mgr_ctx->common.cb_priv,

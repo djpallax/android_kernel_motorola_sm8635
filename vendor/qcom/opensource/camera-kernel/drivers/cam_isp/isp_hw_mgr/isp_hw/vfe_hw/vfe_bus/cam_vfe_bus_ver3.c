@@ -5,9 +5,11 @@
  */
 
 
+#include <linux/of.h>
 #include <linux/ratelimit.h>
 #include <linux/slab.h>
 #include <media/cam_isp.h>
+#include <linux/timekeeping.h>
 
 #include "cam_io_util.h"
 #include "cam_debug_util.h"
@@ -218,7 +220,39 @@ struct cam_vfe_bus_ver3_vfe_out_data {
 	uint64_t                         pid_mask;
 };
 
+struct cam_vfe_bus_ver3_wm_prepared {
+	u64 request_id;
+	u32 res_id;
+	u32 plane;
+	u32 io_format;
+	u32 wm_format;
+	u32 width;
+	u32 height;
+	u32 stride;
+	u32 slice_height;
+	u32 packer;
+	bool scratch;
+	bool valid;
+};
+
+struct cam_vfe_bus_ver3_wm_fault {
+	struct cam_vfe_bus_ver3_wm_prepared prepared;
+	u32 cfg;
+	u32 image_cfg[3];
+	u32 packer;
+	u32 frame_incr;
+	u32 frame_header_id;
+};
+
 struct cam_vfe_bus_ver3_priv {
+	/* First image-size failure per VFE860 hardware initialization. */
+	bool                                   capture_wm_fault;
+	bool                                   wm_fault_captured;
+	u32                                    wm_fault_mask;
+	u64                                    wm_fault_ns;
+	struct cam_vfe_bus_ver3_wm_prepared     wm_prepared[CAM_VFE_BUS_VER3_MAX_CLIENTS];
+	struct cam_vfe_bus_ver3_wm_fault        wm_fault[CAM_VFE_BUS_VER3_MAX_CLIENTS];
+
 	struct cam_vfe_bus_ver3_common_data    common_data;
 	uint32_t                               num_client;
 	uint32_t                               num_out;
@@ -2728,9 +2762,78 @@ static int cam_vfe_bus_ver3_handle_rup_irq(uint32_t     evt_id,
 	return (rc == IRQ_HANDLED) ? 0 : -EINVAL;
 }
 
+static void cam_vfe_bus_ver3_capture_wm_fault(struct cam_vfe_bus_ver3_priv *bus_priv, u32 mask)
+{
+	const struct cam_vfe_bus_ver3_reg_offset_bus_client *regs;
+	struct cam_vfe_bus_ver3_common_data *common = &bus_priv->common_data;
+	void __iomem *base = common->mem_base;
+	struct cam_vfe_bus_ver3_wm_fault *fault;
+	u32 i;
+
+	bus_priv->wm_fault_captured = true;
+	bus_priv->wm_fault_ns = ktime_get_boottime_ns();
+
+	spin_lock(&common->spin_lock);
+	for (i = 0; i < bus_priv->num_client; i++) {
+		if (mask & BIT(i))
+			bus_priv->wm_fault[i].prepared = bus_priv->wm_prepared[i];
+	}
+	spin_unlock(&common->spin_lock);
+
+	for (i = 0; i < bus_priv->num_client; i++) {
+		if (!(mask & BIT(i)))
+			continue;
+
+		regs = &bus_priv->bus_hw_info->bus_client_reg[i];
+		fault = &bus_priv->wm_fault[i];
+		fault->cfg = cam_io_r(base + regs->cfg);
+		fault->image_cfg[0] = cam_io_r(base + regs->image_cfg_0);
+		fault->image_cfg[1] = cam_io_r(base + regs->image_cfg_1);
+		fault->image_cfg[2] = cam_io_r(base + regs->image_cfg_2);
+		fault->packer = cam_io_r(base + regs->packer_cfg);
+		fault->frame_incr = cam_io_r(base + regs->frame_incr);
+		fault->frame_header_id = 0;
+		if (regs->frame_header_cfg && (fault->cfg & BIT(2)))
+			fault->frame_header_id = cam_io_r(base + regs->frame_header_cfg);
+	}
+
+	bus_priv->wm_fault_mask = mask;
+}
+
+static void cam_vfe_bus_ver3_log_wm_fault(struct cam_vfe_bus_ver3_priv *bus_priv)
+{
+	const struct cam_vfe_bus_ver3_wm_prepared *prepared;
+	const struct cam_vfe_bus_ver3_wm_fault *fault;
+	u32 i;
+
+	for (i = 0; i < bus_priv->num_client; i++) {
+		if (!(bus_priv->wm_fault_mask & BIT(i)))
+			continue;
+
+		fault = &bus_priv->wm_fault[i];
+		prepared = &fault->prepared;
+		CAM_ERR(CAM_ISP,
+			"VFE:%u WM:%u fault_ns=%llu cfg=0x%x image_cfg=%08x/%08x/%08x packer=0x%x frame_incr=0x%x frame_header_id=0x%x",
+			bus_priv->common_data.core_index, i, bus_priv->wm_fault_ns,
+			fault->cfg, fault->image_cfg[0], fault->image_cfg[1],
+			fault->image_cfg[2], fault->packer, fault->frame_incr,
+			fault->frame_header_id);
+		if (prepared->valid)
+			CAM_ERR(CAM_ISP,
+				"VFE:%u WM:%u last prepared req=%llu res=0x%x plane=%u scratch=%u io_fmt=0x%x wm_fmt=0x%x size=%ux%u stride=%u slice=%u sw_packer=0x%x",
+				bus_priv->common_data.core_index, i, prepared->request_id,
+				prepared->res_id, prepared->plane, prepared->scratch,
+				prepared->io_format, prepared->wm_format, prepared->width,
+				prepared->height, prepared->stride, prepared->slice_height,
+				prepared->packer);
+	}
+	bus_priv->wm_fault_mask = 0;
+}
+
 static int cam_vfe_bus_ver3_handle_err_irq_top_half(uint32_t evt_id,
 	struct cam_irq_th_payload *th_payload)
 {
+	u32 image_size_status;
 	int i = 0, rc = 0;
 	struct cam_vfe_bus_ver3_priv *bus_priv =
 		th_payload->handler_priv;
@@ -2746,10 +2849,19 @@ static int cam_vfe_bus_ver3_handle_err_irq_top_half(uint32_t evt_id,
 	cam_irq_controller_disable_irq(bus_priv->common_data.bus_irq_controller,
 		bus_priv->error_irq_handle);
 
+	image_size_status = cam_io_r_mb(bus_priv->common_data.mem_base +
+		bus_priv->common_data.common_reg->image_size_violation_status);
+	if (bus_priv->capture_wm_fault && !bus_priv->wm_fault_captured &&
+	    (th_payload->evt_status_arr[0] & BIT(31)) && image_size_status)
+		cam_vfe_bus_ver3_capture_wm_fault(bus_priv, image_size_status);
+
 	rc  = cam_vfe_bus_ver3_get_evt_payload(&bus_priv->common_data,
 		&evt_payload);
-	if (rc)
+	if (rc) {
+		if (bus_priv->wm_fault_mask)
+			cam_vfe_bus_ver3_log_wm_fault(bus_priv);
 		return rc;
+	}
 
 	for (i = 0; i < th_payload->num_registers; i++)
 		evt_payload->irq_reg_val[i] = th_payload->evt_status_arr[i];
@@ -2760,9 +2872,7 @@ static int cam_vfe_bus_ver3_handle_err_irq_top_half(uint32_t evt_id,
 		bus_priv->common_data.mem_base +
 		bus_priv->common_data.common_reg->ccif_violation_status);
 
-	evt_payload->image_size_violation_status = cam_io_r_mb(
-		bus_priv->common_data.mem_base +
-		bus_priv->common_data.common_reg->image_size_violation_status);
+	evt_payload->image_size_violation_status = image_size_status;
 
 	th_payload->evt_payload_priv = evt_payload;
 
@@ -2858,6 +2968,9 @@ static int cam_vfe_bus_ver3_handle_err_irq_bottom_half(
 
 	memset(&evt_info, 0, sizeof(evt_info));
 	memset(&err_evt_info, 0, sizeof(err_evt_info));
+	if (bus_priv->wm_fault_mask)
+		cam_vfe_bus_ver3_log_wm_fault(bus_priv);
+
 	memset(&violation_type, 0, sizeof(violation_type));
 
 	if (image_size_violation || constraint_violation) {
@@ -3305,7 +3418,7 @@ static int cam_vfe_bus_ver3_update_wm(void *priv, void *cmd_args,
 {
 	struct cam_isp_hw_get_cmd_update         *update_buf;
 	struct cam_vfe_bus_ver3_priv             *bus_priv;
-	struct cam_buf_io_cfg                    *io_cfg;
+	struct cam_buf_io_cfg                    *io_cfg = NULL;
 	struct cam_vfe_bus_ver3_vfe_out_data     *vfe_out_data = NULL;
 	struct cam_vfe_bus_ver3_wm_resource_data *wm_data = NULL;
 	struct cam_cdm_utils_ops                       *cdm_util_ops;
@@ -3350,6 +3463,8 @@ static int cam_vfe_bus_ver3_update_wm(void *priv, void *cmd_args,
 	}
 
 	for (i = 0, j = 0; i < vfe_out_data->num_wm; i++) {
+		u32 first_pair = j;
+
 		if (j >= (MAX_REG_VAL_PAIR_SIZE - MAX_BUF_UPDATE_REG_NUM * 2)) {
 			CAM_ERR(CAM_ISP,
 				"VFE:%u reg_val_pair %d exceeds the array limit %zu",
@@ -3554,6 +3669,30 @@ static int cam_vfe_bus_ver3_update_wm(void *priv, void *cmd_args,
 			wm_data->hw_regs->cfg,
 			wm_data->en_cfg);
 
+		if (bus_priv->capture_wm_fault && io_cfg &&
+		    update_buf->wm_update->request_id == 1) {
+			const struct cam_vfe_bus_ver3_reg_offset_bus_client *regs = wm_data->hw_regs;
+			const u32 offsets[] = { regs->cfg, regs->image_cfg_0, regs->image_cfg_1,
+				regs->image_cfg_2, regs->packer_cfg, regs->frame_incr };
+			u32 values[ARRAY_SIZE(offsets)] = { 0 };
+			u32 k, field, written = 0;
+
+			/* Some fields retain prior programming. Record only generated writes. */
+			for (k = first_pair; k < j; k += 2) {
+				for (field = 0; field < ARRAY_SIZE(offsets); field++) {
+					if (reg_val_pair[k] == offsets[field]) {
+						values[field] = reg_val_pair[k + 1];
+						written |= BIT(field);
+					}
+				}
+			}
+			CAM_INFO(CAM_ISP,
+				"VFE:%u WM:%u prepared req=1 res=%#x plane=%u written=%#x cfg=%#x image_cfg=%08x/%08x/%08x packer=%#x frame_incr=%#x",
+				bus_priv->common_data.core_index, wm_data->index,
+				update_buf->res->res_id, i, written, values[0], values[1],
+				values[2], values[3], values[4], values[5]);
+		}
+
 		/* set initial configuration done */
 		if (!wm_data->init_cfg_done)
 			wm_data->init_cfg_done = true;
@@ -3578,6 +3717,38 @@ static int cam_vfe_bus_ver3_update_wm(void *priv, void *cmd_args,
 
 		/* cdm util returns dwords, need to convert to bytes */
 		update_buf->cmd.used_bytes = size * 4;
+
+		if (bus_priv->capture_wm_fault) {
+			unsigned long flags;
+
+			/* CDM may apply this buffer after the current frame. */
+			spin_lock_irqsave(&bus_priv->common_data.spin_lock, flags);
+			for (i = 0; i < vfe_out_data->num_wm; i++) {
+				wm_data = vfe_out_data->wm_res[i].res_priv;
+				bus_priv->wm_prepared[wm_data->index] =
+					(struct cam_vfe_bus_ver3_wm_prepared) {
+					.request_id = io_cfg ?
+						update_buf->wm_update->request_id : 0,
+					.res_id = update_buf->res->res_id,
+					.plane = i,
+					.io_format = io_cfg ? io_cfg->format : 0,
+					.wm_format = wm_data->format,
+					.width = io_cfg ? io_cfg->planes[i].width :
+						update_buf->wm_update->width,
+					.height = io_cfg ? io_cfg->planes[i].height :
+						update_buf->wm_update->height,
+					.stride = io_cfg ? io_cfg->planes[i].plane_stride :
+						update_buf->wm_update->stride,
+					.slice_height = io_cfg ? io_cfg->planes[i].slice_height :
+						update_buf->wm_update->slice_height,
+					.packer = wm_data->en_ubwc ? wm_data->packer_cfg :
+						wm_data->pack_fmt,
+					.scratch = update_buf->use_scratch_cfg,
+					.valid = true,
+				};
+			}
+			spin_unlock_irqrestore(&bus_priv->common_data.spin_lock, flags);
+		}
 	} else {
 		CAM_DBG(CAM_ISP,
 			"No reg val pairs. num_wms: %u VFE:%u",
@@ -4278,6 +4449,8 @@ static int cam_vfe_bus_ver3_init_hw(void *hw_priv,
 		bus_priv->common_data.buf_done_controller =
 			bus_priv->common_data.bus_irq_controller;
 
+	bus_priv->wm_fault_captured = false;
+	bus_priv->wm_fault_mask = 0;
 	bus_priv->common_data.hw_init = true;
 
 	CAM_DBG(CAM_ISP, "VFE:%u bus-wr hw-version:0x%x",
@@ -4310,6 +4483,8 @@ static int cam_vfe_bus_ver3_deinit_hw(void *hw_priv,
 		list_add_tail(&bus_priv->common_data.evt_payload[i].list,
 			&bus_priv->common_data.free_payload_list);
 	}
+	if (bus_priv->capture_wm_fault)
+		memset(bus_priv->wm_prepared, 0, sizeof(bus_priv->wm_prepared));
 	bus_priv->common_data.hw_init = false;
 	spin_unlock_irqrestore(&bus_priv->common_data.spin_lock, flags);
 
@@ -4634,6 +4809,7 @@ int cam_vfe_bus_ver3_init(
 	bus_priv->constraint_error_list = ver3_hw_info->constraint_error_list;
 	bus_priv->common_data.soc_info = soc_info;
 	bus_priv->bus_hw_info = ver3_hw_info;
+	bus_priv->capture_wm_fault = of_device_is_compatible(soc_info->dev->of_node, "qcom,vfe860");
 
 	if (bus_priv->num_out >= CAM_VFE_BUS_VER3_VFE_OUT_MAX) {
 		CAM_ERR(CAM_ISP, "VFE:%u number of vfe out:%d more than max value:%d ",
