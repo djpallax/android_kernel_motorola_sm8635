@@ -282,6 +282,9 @@ static int pm8941_pwrkey_freeze(struct device *dev)
 		pr_debug("Disabling and freeing pwrkey interrupts\n");
 		disable_irq(pwrkey->irq);
 		devm_free_irq(dev, pwrkey->irq, pwrkey);
+		dev_info_ratelimited(dev,
+			"CTWO_PWRKEY freeze irq=%d freed=1 target=%u may_wake=%u\n",
+			pwrkey->irq, pm_suspend_target_state, device_may_wakeup(dev));
 	}
 
 	return 0;
@@ -307,12 +310,20 @@ static int pm8941_pwrkey_restore(struct device *dev)
 		return error;
 	}
 
+	dev_info_ratelimited(dev,
+		"CTWO_PWRKEY restore irq=%d requested=1 target=%u\n",
+		pwrkey->irq, pm_suspend_target_state);
 	return 0;
 }
 
 static int pm8941_pwrkey_suspend(struct device *dev)
 {
 	struct pm8941_pwrkey *pwrkey = dev_get_drvdata(dev);
+
+	dev_info_ratelimited(dev,
+		"CTWO_PWRKEY suspend irq=%d target=%u may_wake=%u deep_branch=%u\n",
+		pwrkey->irq, pm_suspend_target_state, device_may_wakeup(dev),
+		pm_suspend_target_state == PM_SUSPEND_MEM);
 
 	if (pm_suspend_target_state == PM_SUSPEND_MEM)
 		return pm8941_pwrkey_freeze(dev);
@@ -326,6 +337,11 @@ static int pm8941_pwrkey_suspend(struct device *dev)
 static int pm8941_pwrkey_resume(struct device *dev)
 {
 	struct pm8941_pwrkey *pwrkey = dev_get_drvdata(dev);
+
+	dev_info_ratelimited(dev,
+		"CTWO_PWRKEY resume irq=%d target=%u may_wake=%u deep_branch=%u\n",
+		pwrkey->irq, pm_suspend_target_state, device_may_wakeup(dev),
+		pm_suspend_target_state == PM_SUSPEND_MEM);
 
 	if (pm_suspend_target_state == PM_SUSPEND_MEM)
 		return pm8941_pwrkey_restore(dev);
