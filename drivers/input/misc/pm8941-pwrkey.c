@@ -86,6 +86,7 @@ struct pm8941_pwrkey {
 	bool last_status;
 	bool pull_up;
 	bool log_kpd_event;
+	bool wake_irq_enabled;
 	const struct pm8941_data *data;
 };
 
@@ -319,36 +320,44 @@ static int pm8941_pwrkey_restore(struct device *dev)
 static int pm8941_pwrkey_suspend(struct device *dev)
 {
 	struct pm8941_pwrkey *pwrkey = dev_get_drvdata(dev);
+	int error;
+
+	/* Keep the IRQ registered across system suspend, including deep sleep. */
+	if (device_may_wakeup(dev) && !pwrkey->wake_irq_enabled) {
+		error = enable_irq_wake(pwrkey->irq);
+		if (error) {
+			dev_err(dev, "Failed to enable IRQ wake: %d\n", error);
+			return error;
+		}
+		pwrkey->wake_irq_enabled = true;
+	}
 
 	dev_info_ratelimited(dev,
-		"CTWO_PWRKEY suspend irq=%d target=%u may_wake=%u deep_branch=%u\n",
+		"CTWO_PWRKEY suspend irq=%d target=%u may_wake=%u armed=%u\n",
 		pwrkey->irq, pm_suspend_target_state, device_may_wakeup(dev),
-		pm_suspend_target_state == PM_SUSPEND_MEM);
-
-	if (pm_suspend_target_state == PM_SUSPEND_MEM)
-		return pm8941_pwrkey_freeze(dev);
-
-	if (device_may_wakeup(dev))
-		enable_irq_wake(pwrkey->irq);
-
+		pwrkey->wake_irq_enabled);
 	return 0;
 }
 
 static int pm8941_pwrkey_resume(struct device *dev)
 {
 	struct pm8941_pwrkey *pwrkey = dev_get_drvdata(dev);
+	int error;
+
+	/* Balance the successful enable even if wakeup policy has changed. */
+	if (pwrkey->wake_irq_enabled) {
+		error = disable_irq_wake(pwrkey->irq);
+		if (error) {
+			dev_err(dev, "Failed to disable IRQ wake: %d\n", error);
+			return error;
+		}
+		pwrkey->wake_irq_enabled = false;
+	}
 
 	dev_info_ratelimited(dev,
-		"CTWO_PWRKEY resume irq=%d target=%u may_wake=%u deep_branch=%u\n",
+		"CTWO_PWRKEY resume irq=%d target=%u may_wake=%u armed=%u\n",
 		pwrkey->irq, pm_suspend_target_state, device_may_wakeup(dev),
-		pm_suspend_target_state == PM_SUSPEND_MEM);
-
-	if (pm_suspend_target_state == PM_SUSPEND_MEM)
-		return pm8941_pwrkey_restore(dev);
-
-	if (device_may_wakeup(dev))
-		disable_irq_wake(pwrkey->irq);
-
+		pwrkey->wake_irq_enabled);
 	return 0;
 }
 
