@@ -648,6 +648,12 @@ struct gpii {
 	bool unlock_tre_set;
 	bool dual_ee_sync_flag;
 	bool is_resumed;
+	/* Diagnostic-only state; never consulted by recovery. */
+	unsigned long diag_failed;
+	u32 diag_irq_type;
+	u32 diag_irq_source;
+	u32 diag_irq_state;
+	u32 diag_irq_ch;
 	bool restore_event_allocated;
 	unsigned int restore_channels_allocated;
 	bool is_multi_desc;
@@ -1671,6 +1677,65 @@ dmaengine_slave_config_fail:
 }
 EXPORT_SYMBOL_GPL(geni_gsi_common_request_channel);
 
+/*
+ * One first-failure record per GPII lifetime, independent of rate limits.
+ * No MMIO here: callers may already be unwinding or disabling interrupts.
+ */
+static bool gpi_diag_failure(struct gpii *gpii, const char *op, int ret)
+{
+	if (test_and_set_bit(0, &gpii->diag_failed))
+		return false;
+
+	dev_err(gpii->gpi_dev->dev,
+		"CTWO_GPI first-failure gpii=%u op=%s ret=%d pm=%u resumed=%u irq=%d configured=%u alloc_ev=%u alloc_ch=%u cached_ev=%u cached_tx=%u cached_rx=%u irq_last=%#x source=%#x\n",
+		gpii->gpii_id, op, ret, gpii->pm_state, gpii->is_resumed,
+		gpii->irq, gpii->configured_irq, gpii->restore_event_allocated,
+		gpii->restore_channels_allocated, gpii->ev_state,
+		gpii->gpii_chan[0].ch_state, gpii->gpii_chan[1].ch_state,
+		READ_ONCE(gpii->diag_irq_type), READ_ONCE(gpii->diag_irq_source));
+	return true;
+}
+
+static void gpi_diag_transition(struct gpii *gpii, const char *op, int ret,
+				u32 ctrl)
+{
+	dev_info_ratelimited(gpii->gpi_dev->dev,
+		"CTWO_GPI gpii=%u op=%s ret=%d ctrl=%u pm=%u resumed=%u alloc_ev=%u alloc_ch=%u\n",
+		gpii->gpii_id, op, ret, ctrl, gpii->pm_state,
+		gpii->is_resumed, gpii->restore_event_allocated,
+		gpii->restore_channels_allocated);
+}
+
+/* Called only after a command failed, while register access is still valid. */
+static void gpi_diag_cmd_failure(struct gpii *gpii, struct gpii_chan *gpii_chan,
+				enum gpi_cmd gpi_cmd, bool completed)
+{
+	u32 chid = IS_CHAN_CMD(gpi_cmd) ? gpii_chan->chid : MAX_CHANNELS_PER_GPII;
+	u32 offset, irq_stat, raw, actual;
+
+	if (gpi_diag_failure(gpii, TO_GPI_CMD_STR(gpi_cmd), -EIO)) {
+		/* These context/status registers are also read by the ISR. */
+		offset = GPI_GPII_n_CNTXT_TYPE_IRQ_OFFS(gpii->gpii_id);
+		irq_stat = gpi_read_reg(gpii, gpii->regs + offset);
+		raw = gpi_read_reg(gpii, (IS_CHAN_CMD(gpi_cmd) ?
+			gpii_chan->ch_cntxt_base_reg : gpii->ev_cntxt_base_reg) +
+			CNTXT_0_CONFIG);
+		actual = IS_CHAN_CMD(gpi_cmd) ?
+			(raw & GPI_GPII_n_CH_k_CNTXT_0_CHSTATE_BMSK) >>
+			GPI_GPII_n_CH_k_CNTXT_0_CHSTATE_SHFT :
+			(raw & GPI_GPII_n_EV_CH_k_CNTXT_0_CHSTATE_BMSK) >>
+			GPI_GPII_n_EV_CH_k_CNTXT_0_CHSTATE_SHFT;
+		dev_err(gpii->gpi_dev->dev,
+			"CTWO_GPI gpii=%u cmd=%s ch=%u completed=%u expected=%u actual=%u raw=%#x irq_now=%#x irq_last=%#x completion_src=%#x completion_ch=%u completion_raw=%#x\n",
+			gpii->gpii_id, TO_GPI_CMD_STR(gpi_cmd), chid, completed,
+			gpi_cmd_info[gpi_cmd].state, actual, raw, irq_stat,
+			READ_ONCE(gpii->diag_irq_type),
+			READ_ONCE(gpii->diag_irq_source),
+			READ_ONCE(gpii->diag_irq_ch),
+			READ_ONCE(gpii->diag_irq_state));
+	}
+}
+
 /* Sends gpii event or channel command */
 static int gpi_send_cmd(struct gpii *gpii,
 			struct gpii_chan *gpii_chan,
@@ -1693,6 +1758,9 @@ static int gpi_send_cmd(struct gpii *gpii,
 	/* send opcode and wait for completion */
 	reinit_completion(&gpii->cmd_completion);
 	gpii->gpi_cmd = gpi_cmd;
+	WRITE_ONCE(gpii->diag_irq_source, 0);
+	WRITE_ONCE(gpii->diag_irq_state, ~0U);
+	WRITE_ONCE(gpii->diag_irq_ch, MAX_CHANNELS_PER_GPII);
 
 	cmd_reg = IS_CHAN_CMD(gpi_cmd) ? gpii_chan->ch_cmd_reg :
 		gpii->ev_cmd_reg;
@@ -1703,7 +1771,16 @@ static int gpi_send_cmd(struct gpii *gpii,
 	timeout = wait_for_completion_timeout(&gpii->cmd_completion,
 			msecs_to_jiffies(gpi_cmd_info[gpi_cmd].timeout_ms));
 
+	dev_info_ratelimited(gpii->gpi_dev->dev,
+		"CTWO_GPI completion gpii=%u cmd=%s ch=%u completed=%u expected=%u cached=%u irq_last=%#x source=%#x irq_ch=%u raw=%#x\n",
+		gpii->gpii_id, TO_GPI_CMD_STR(gpi_cmd), chid, !!timeout,
+		gpi_cmd_info[gpi_cmd].state,
+		IS_CHAN_CMD(gpi_cmd) ? gpii_chan->ch_state : gpii->ev_state,
+		READ_ONCE(gpii->diag_irq_type), READ_ONCE(gpii->diag_irq_source),
+		READ_ONCE(gpii->diag_irq_ch), READ_ONCE(gpii->diag_irq_state));
+
 	if (!timeout) {
+		gpi_diag_cmd_failure(gpii, gpii_chan, gpi_cmd, false);
 		offset = GPI_GPII_n_CNTXT_TYPE_IRQ_OFFS(gpii->gpii_id);
 		irq_stat = gpi_read_reg(gpii, gpii->regs + offset);
 		GPII_ERR(gpii, chid,
@@ -1722,6 +1799,7 @@ static int gpi_send_cmd(struct gpii *gpii,
 	    gpii->ev_state == gpi_cmd_info[gpi_cmd].state)
 		return 0;
 
+	gpi_diag_cmd_failure(gpii, gpii_chan, gpi_cmd, true);
 	return -EIO;
 }
 
@@ -1955,6 +2033,9 @@ static void gpi_process_ch_ctrl_irq(struct gpii *gpii)
 		GPII_VERB(gpii, chid, "processing channel ctrl irq\n");
 		state = gpi_read_reg(gpii, gpii_chan->ch_cntxt_base_reg +
 				     CNTXT_0_CONFIG);
+		WRITE_ONCE(gpii->diag_irq_source, ch_irq);
+		WRITE_ONCE(gpii->diag_irq_ch, chid);
+		WRITE_ONCE(gpii->diag_irq_state, state);
 		state = (state & GPI_GPII_n_CH_k_CNTXT_0_CHSTATE_BMSK) >>
 			GPI_GPII_n_CH_k_CNTXT_0_CHSTATE_SHFT;
 
@@ -2105,6 +2186,7 @@ static irqreturn_t gpi_handle_irq(int irq, void *data)
 	type = gpi_read_reg(gpii, gpii->regs + offset);
 
 	do {
+		WRITE_ONCE(gpii->diag_irq_type, type);
 		GPII_VERB(gpii, GPI_DBG_COMMON, "CNTXT_TYPE_IRQ:0x%08x\n",
 			  type);
 		/* global gpii error */
@@ -2138,6 +2220,9 @@ static irqreturn_t gpi_handle_irq(int irq, void *data)
 			gpi_write_reg(gpii, gpii->regs + offset, ev_ch_irq);
 			ev_state = gpi_read_reg(gpii, gpii->ev_cntxt_base_reg +
 						CNTXT_0_CONFIG);
+			WRITE_ONCE(gpii->diag_irq_source, ev_ch_irq);
+			WRITE_ONCE(gpii->diag_irq_ch, MAX_CHANNELS_PER_GPII);
+			WRITE_ONCE(gpii->diag_irq_state, ev_state);
 			ev_state &= GPI_GPII_n_EV_CH_k_CNTXT_0_CHSTATE_BMSK;
 			ev_state >>= GPI_GPII_n_EV_CH_k_CNTXT_0_CHSTATE_SHFT;
 
@@ -2836,8 +2921,13 @@ static int gpi_restart_channels(struct gpii *gpii)
 		ret = read_poll_timeout(gpi_get_channel_state, state,
 					state != CH_STATE_STOP_IN_PROC, 10,
 					CMD_TIMEOUT_MS * USEC_PER_MSEC, false, chan);
-		if (ret)
+		if (ret) {
+			if (gpi_diag_failure(gpii, "restart-poll", ret))
+				dev_err(gpii->gpi_dev->dev,
+					"CTWO_GPI ch=%u actual=%u expected=not-STOP_IN_PROC\n",
+					chan->chid, state);
 			return ret;
+		}
 
 		if (state == CH_STATE_STARTED) {
 			write_lock_irq(&gpii->pm_lock);
@@ -2845,8 +2935,13 @@ static int gpi_restart_channels(struct gpii *gpii)
 			write_unlock_irq(&gpii->pm_lock);
 			continue;
 		}
-		if (state != CH_STATE_STOPPED && state != CH_STATE_ALLOCATED)
+		if (state != CH_STATE_STOPPED && state != CH_STATE_ALLOCATED) {
+			if (gpi_diag_failure(gpii, "restart-state", -EIO))
+				dev_err(gpii->gpi_dev->dev,
+					"CTWO_GPI ch=%u actual=%u expected=STARTED/STOPPED/ALLOCATED\n",
+					chan->chid, state);
 			return -EIO;
+		}
 
 		ret = gpi_start_chan(chan);
 		if (ret)
@@ -3410,6 +3505,7 @@ static int gpi_pause(struct dma_chan *chan)
 
 	GPII_INFO(gpii, gpii_chan->chid, "Enter\n");
 	mutex_lock(&gpii->ctrl_lock);
+	gpi_diag_transition(gpii, "pause-enter", 0, gpi_ctrl->cmd);
 
 	/* if gpi_pause already done we are not doing again*/
 	if (!gpii->is_resumed) {
@@ -3430,6 +3526,7 @@ static int gpi_pause(struct dma_chan *chan)
 	cntxt_rp = gpi_read_reg(gpii, gpii->ev_ring_rp_lsb_reg);
 	if (!cntxt_rp) {
 		GPII_ERR(gpii, GPI_DBG_COMMON, "invalid cntxt_rp");
+		gpi_diag_failure(gpii, "pause-context-rp", -EINVAL);
 		mutex_unlock(&gpii->ctrl_lock);
 		return -EINVAL;
 	}
@@ -3437,6 +3534,7 @@ static int gpi_pause(struct dma_chan *chan)
 	local_rp = to_physical(ev_ring, ev_ring->rp);
 	if (!local_rp) {
 		GPII_ERR(gpii, GPI_DBG_COMMON, "invalid local_rp");
+		gpi_diag_failure(gpii, "pause-local-rp", -EINVAL);
 		mutex_unlock(&gpii->ctrl_lock);
 		return -EINVAL;
 	}
@@ -3538,6 +3636,7 @@ static int gpi_pause(struct dma_chan *chan)
 	GPII_INFO(gpii, gpii_chan->chid, "iter:%d\n", iter);
 	disable_irq(gpii->irq);
 	gpii->is_resumed = false;
+	gpi_diag_transition(gpii, "pause-done", 0, gpi_ctrl->cmd);
 	mutex_unlock(&gpii->ctrl_lock);
 	return 0;
 
@@ -3564,6 +3663,7 @@ static int gpi_resume(struct dma_chan *chan)
 	GPII_INFO(gpii, gpii_chan->chid, "enter\n");
 
 	mutex_lock(&gpii->ctrl_lock);
+	gpi_diag_transition(gpii, "resume-enter", 0, gpi_ctrl->cmd);
 	if (gpii->is_resumed) {
 		GPII_ERR(gpii, gpii_chan->chid, "Already resumed\n");
 		mutex_unlock(&gpii->ctrl_lock);
@@ -3593,10 +3693,13 @@ static int gpi_resume(struct dma_chan *chan)
 	gpii->pm_state = ACTIVE_STATE;
 	write_unlock_irq(&gpii->pm_lock);
 	gpii->is_resumed = true;
+	gpi_diag_transition(gpii, "resume-done", 0, gpi_ctrl->cmd);
 	mutex_unlock(&gpii->ctrl_lock);
 	return 0;
 
 err_disable_irq:
+	gpi_diag_failure(gpii, "resume", ret);
+	gpi_diag_transition(gpii, "resume-failed", ret, gpi_ctrl->cmd);
 	disable_irq(gpii->irq);
 	mutex_unlock(&gpii->ctrl_lock);
 	return ret;
@@ -3755,6 +3858,10 @@ static int gpi_unwind_deep_sleep_restore(struct gpii *gpii)
 			if (ret)
 				return ret;
 		} else if (state != CH_STATE_ALLOCATED) {
+			if (gpi_diag_failure(gpii, "unwind-state", -EIO))
+				dev_err(gpii->gpi_dev->dev,
+					"CTWO_GPI ch=%u actual=%u expected=ALLOCATED\n",
+					chan->chid, state);
 			return -EIO;
 		}
 
@@ -3782,6 +3889,7 @@ static int gpi_deep_sleep_exit_config(struct dma_chan *chan,
 	struct gpi_ring *ring_ch = NULL;
 	struct gpi_ring *ring_ev = NULL;
 	int i, ret, unwind_ret;
+	const char *stage = "irq-config";
 
 	GPII_INFO(gpii, gpii_chan->chid, "enter\n");
 
@@ -3789,6 +3897,7 @@ static int gpi_deep_sleep_exit_config(struct dma_chan *chan,
 	if (ret)
 		goto disable_interrupts;
 
+	stage = "restore-unwind";
 	ret = gpi_unwind_deep_sleep_restore(gpii);
 	if (ret)
 		goto disable_interrupts;
@@ -3808,6 +3917,7 @@ static int gpi_deep_sleep_exit_config(struct dma_chan *chan,
 	ring_ev->rp = ring_ev->base;
 
 	/* allocate event rings */
+	stage = "event-allocate";
 	ret = gpi_alloc_ev_chan(gpii);
 	if (ret) {
 		GPII_ERR(gpii, gpii_chan->chid,
@@ -3818,6 +3928,7 @@ static int gpi_deep_sleep_exit_config(struct dma_chan *chan,
 
 	/* Allocate all channels */
 	for (i = 0; i < MAX_CHANNELS_PER_GPII; i++) {
+		stage = "channel-allocate";
 		ret = gpi_alloc_chan(&gpii->gpii_chan[i], true);
 		if (ret) {
 			GPII_ERR(gpii, gpii->gpii_chan[i].chid,
@@ -3829,6 +3940,7 @@ static int gpi_deep_sleep_exit_config(struct dma_chan *chan,
 
 	/* start channels  */
 	for (i = 0; i < MAX_CHANNELS_PER_GPII; i++) {
+		stage = "channel-start";
 		ret = gpi_start_chan(&gpii->gpii_chan[i]);
 		if (ret) {
 			GPII_ERR(gpii, gpii->gpii_chan[i].chid,
@@ -3841,10 +3953,12 @@ static int gpi_deep_sleep_exit_config(struct dma_chan *chan,
 	return 0;
 
 unwind:
+	gpi_diag_failure(gpii, stage, ret);
 	unwind_ret = gpi_unwind_deep_sleep_restore(gpii);
 	if (unwind_ret)
 		GPII_ERR(gpii, GPI_DBG_COMMON, "Restore unwind failed: %d\n", unwind_ret);
 disable_interrupts:
+	gpi_diag_failure(gpii, stage, ret);
 	gpi_disable_interrupts(gpii);
 	return ret;
 }
