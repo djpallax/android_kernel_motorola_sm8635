@@ -14,6 +14,7 @@
 #include <linux/iommu.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
+#include <linux/iopoll.h>
 #include <linux/ipc_logging.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -647,6 +648,8 @@ struct gpii {
 	bool unlock_tre_set;
 	bool dual_ee_sync_flag;
 	bool is_resumed;
+	bool restore_event_allocated;
+	unsigned int restore_channels_allocated;
 	bool is_multi_desc;
 	int num_msgs;
 };
@@ -2813,6 +2816,46 @@ static int gpi_start_chan(struct gpii_chan *gpii_chan)
 	return 0;
 }
 
+static u32 gpi_get_channel_state(struct gpii_chan *chan)
+{
+	u32 state = gpi_read_reg(chan->gpii, chan->ch_cntxt_base_reg + CNTXT_0_CONFIG);
+
+	return (state & GPI_GPII_n_CH_k_CNTXT_0_CHSTATE_BMSK) >>
+		GPI_GPII_n_CH_k_CNTXT_0_CHSTATE_SHFT;
+}
+
+/* ctrl_lock serializes channel commands; a failed STOP may complete late. */
+static int gpi_restart_channels(struct gpii *gpii)
+{
+	struct gpii_chan *chan;
+	u32 state;
+	int i, ret;
+
+	for (i = 0; i < MAX_CHANNELS_PER_GPII; i++) {
+		chan = &gpii->gpii_chan[i];
+		ret = read_poll_timeout(gpi_get_channel_state, state,
+					state != CH_STATE_STOP_IN_PROC, 10,
+					CMD_TIMEOUT_MS * USEC_PER_MSEC, false, chan);
+		if (ret)
+			return ret;
+
+		if (state == CH_STATE_STARTED) {
+			write_lock_irq(&gpii->pm_lock);
+			chan->pm_state = ACTIVE_STATE;
+			write_unlock_irq(&gpii->pm_lock);
+			continue;
+		}
+		if (state != CH_STATE_STOPPED && state != CH_STATE_ALLOCATED)
+			return -EIO;
+
+		ret = gpi_start_chan(chan);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
 /* allocate and configure the transfer channel */
 static int gpi_alloc_chan(struct gpii_chan *gpii_chan, bool send_alloc_cmd)
 {
@@ -3427,8 +3470,7 @@ static int gpi_pause(struct dma_chan *chan)
 		if (ret) {
 			GPII_ERR(gpii, gpii->gpii_chan[i].chid,
 				 "Error stopping chan, ret:%d\n", ret);
-			mutex_unlock(&gpii->ctrl_lock);
-			return -ECONNRESET;
+			goto restart_channels;
 		}
 	}
 
@@ -3479,8 +3521,7 @@ static int gpi_pause(struct dma_chan *chan)
 			if (ret) {
 				GPII_ERR(gpii, gpii_chan->chid,
 					 "Error Starting Channel ret:%d\n", ret);
-				mutex_unlock(&gpii->ctrl_lock);
-				return -ECONNRESET;
+				goto restart_channels;
 			}
 		}
 	}
@@ -3499,6 +3540,17 @@ static int gpi_pause(struct dma_chan *chan)
 	gpii->is_resumed = false;
 	mutex_unlock(&gpii->ctrl_lock);
 	return 0;
+
+restart_channels:
+	/* Retry without resetting rings or discarding DMA descriptors. */
+	ret = gpi_restart_channels(gpii);
+	if (ret) {
+		GPII_ERR(gpii, GPI_DBG_COMMON, "Pause recovery failed: %d\n", ret);
+		disable_irq(gpii->irq);
+		gpii->is_resumed = false;
+	}
+	mutex_unlock(&gpii->ctrl_lock);
+	return -ECONNRESET;
 }
 
 /* resume dma transfer */
@@ -3507,62 +3559,47 @@ static int gpi_resume(struct dma_chan *chan)
 	struct gpii_chan *gpii_chan = to_gpii_chan(chan);
 	struct gpii *gpii = gpii_chan->gpii;
 	struct msm_gpi_ctrl *gpi_ctrl = chan->private;
-	int i;
 	int ret;
 
 	GPII_INFO(gpii, gpii_chan->chid, "enter\n");
 
 	mutex_lock(&gpii->ctrl_lock);
-	/* if gpi_pause not done we are not doing resume */
 	if (gpii->is_resumed) {
 		GPII_ERR(gpii, gpii_chan->chid, "Already resumed\n");
 		mutex_unlock(&gpii->ctrl_lock);
 		return 0;
 	}
-	enable_irq(gpii->irq);
 
-	/* We are updating is_resumed flag in middle of function, because
-	 * enable_irq should happen only one time otherwise we may get
-	 * unbalanced irq results. Without enable_irq we cannot issue commands
-	 * to the gsi hw.
-	 */
-	gpii->is_resumed = true;
-	/* For deep sleep restore the configuration similar to the probe.*/
+	enable_irq(gpii->irq);
 	if (gpi_ctrl->cmd == MSM_GPI_DEEP_SLEEP_INIT) {
 		GPII_INFO(gpii, gpii_chan->chid, "deep sleep config\n");
 		ret = gpi_deep_sleep_exit_config(chan, NULL);
 		if (ret) {
 			GPII_ERR(gpii, gpii_chan->chid,
 				 "Err deep sleep config, ret:%d\n", ret);
-			mutex_unlock(&gpii->ctrl_lock);
-			return ret;
+			goto err_disable_irq;
 		}
-	}
-
-	if (gpii->pm_state == ACTIVE_STATE) {
-		GPII_INFO(gpii, gpii_chan->chid,
-			  "channel is already active\n");
-		mutex_unlock(&gpii->ctrl_lock);
-		return 0;
-	}
-
-	/* send start command to start the channels */
-	for (i = 0; i < MAX_CHANNELS_PER_GPII; i++) {
-		ret = gpi_send_cmd(gpii, &gpii->gpii_chan[i], GPI_CH_CMD_START);
+	} else if (gpii->protocol == SE_PROTOCOL_I2C ||
+		   gpii->pm_state != ACTIVE_STATE) {
+		ret = gpi_restart_channels(gpii);
 		if (ret) {
-			GPII_ERR(gpii, gpii->gpii_chan[i].chid,
-				 "Erro starting chan, ret:%d\n", ret);
-			mutex_unlock(&gpii->ctrl_lock);
-			return ret;
+			GPII_ERR(gpii, gpii_chan->chid,
+				 "Error starting channels, ret:%d\n", ret);
+			goto err_disable_irq;
 		}
 	}
 
 	write_lock_irq(&gpii->pm_lock);
 	gpii->pm_state = ACTIVE_STATE;
 	write_unlock_irq(&gpii->pm_lock);
+	gpii->is_resumed = true;
 	mutex_unlock(&gpii->ctrl_lock);
-
 	return 0;
+
+err_disable_irq:
+	disable_irq(gpii->irq);
+	mutex_unlock(&gpii->ctrl_lock);
+	return ret;
 }
 
 void gpi_desc_free(struct virt_dma_desc *vd)
@@ -3697,6 +3734,46 @@ static void gpi_issue_pending(struct dma_chan *chan)
 	read_unlock_irqrestore(&gpii->pm_lock, pm_lock_flags);
 }
 
+/* Finish unwinding this attempt before initializing the rings again. */
+static int gpi_unwind_deep_sleep_restore(struct gpii *gpii)
+{
+	struct gpii_chan *chan;
+	u32 state;
+	int ret;
+
+	while (gpii->restore_channels_allocated) {
+		chan = &gpii->gpii_chan[gpii->restore_channels_allocated - 1];
+		state = gpi_get_channel_state(chan);
+		if (state == CH_STATE_STARTED) {
+			ret = gpi_send_cmd(gpii, chan, GPI_CH_CMD_STOP);
+			if (ret)
+				return ret;
+			state = CH_STATE_STOPPED;
+		}
+		if (state == CH_STATE_STOPPED) {
+			ret = gpi_send_cmd(gpii, chan, GPI_CH_CMD_RESET);
+			if (ret)
+				return ret;
+		} else if (state != CH_STATE_ALLOCATED) {
+			return -EIO;
+		}
+
+		ret = gpi_reset_chan(chan, GPI_CH_CMD_DE_ALLOC);
+		if (ret)
+			return ret;
+		gpii->restore_channels_allocated--;
+	}
+
+	if (gpii->restore_event_allocated) {
+		ret = gpi_send_cmd(gpii, NULL, GPI_EV_CMD_DEALLOC);
+		if (ret)
+			return ret;
+		gpii->restore_event_allocated = false;
+	}
+
+	return 0;
+}
+
 static int gpi_deep_sleep_exit_config(struct dma_chan *chan,
 				      struct dma_slave_config *config)
 {
@@ -3704,10 +3781,17 @@ static int gpi_deep_sleep_exit_config(struct dma_chan *chan,
 	struct gpii *gpii = gpii_chan->gpii;
 	struct gpi_ring *ring_ch = NULL;
 	struct gpi_ring *ring_ev = NULL;
-	int i = 0;
-	int ret = 0;
+	int i, ret, unwind_ret;
 
 	GPII_INFO(gpii, gpii_chan->chid, "enter\n");
+
+	ret = gpi_config_interrupts(gpii, DEFAULT_IRQ_SETTINGS, 0);
+	if (ret)
+		goto disable_interrupts;
+
+	ret = gpi_unwind_deep_sleep_restore(gpii);
+	if (ret)
+		goto disable_interrupts;
 
 	/* Reset the ring channel for TX,RX to the base address */
 	for (i = 0; i < MAX_CHANNELS_PER_GPII; i++) {
@@ -3723,20 +3807,14 @@ static int gpi_deep_sleep_exit_config(struct dma_chan *chan,
 	ring_ev->wp = ring_ev->base;
 	ring_ev->rp = ring_ev->base;
 
-	ret = gpi_config_interrupts(gpii, DEFAULT_IRQ_SETTINGS, 0);
-	if (ret) {
-		GPII_ERR(gpii, gpii_chan->chid,
-			 "error config. interrupts, ret:%d\n", ret);
-		return ret;
-	}
-
 	/* allocate event rings */
 	ret = gpi_alloc_ev_chan(gpii);
 	if (ret) {
 		GPII_ERR(gpii, gpii_chan->chid,
 			 "error alloc_ev_chan:%d\n", ret);
-		goto error_alloc_ev_ring;
+		goto disable_interrupts;
 	}
+	gpii->restore_event_allocated = true;
 
 	/* Allocate all channels */
 	for (i = 0; i < MAX_CHANNELS_PER_GPII; i++) {
@@ -3744,8 +3822,9 @@ static int gpi_deep_sleep_exit_config(struct dma_chan *chan,
 		if (ret) {
 			GPII_ERR(gpii, gpii->gpii_chan[i].chid,
 				 "Error allocating chan:%d\n", ret);
-			goto error_alloc_chan;
+			goto unwind;
 		}
+		gpii->restore_channels_allocated++;
 	}
 
 	/* start channels  */
@@ -3754,21 +3833,18 @@ static int gpi_deep_sleep_exit_config(struct dma_chan *chan,
 		if (ret) {
 			GPII_ERR(gpii, gpii->gpii_chan[i].chid,
 				 "Error start chan:%d\n", ret);
-			goto error_start_chan;
+			goto unwind;
 		}
 	}
-	return ret;
+	gpii->restore_channels_allocated = 0;
+	gpii->restore_event_allocated = false;
+	return 0;
 
-error_start_chan:
-	for (i = i - 1; i >= 0; i++) {
-		gpi_send_cmd(gpii, gpii_chan, GPI_CH_CMD_STOP);
-		gpi_send_cmd(gpii, gpii_chan, GPI_CH_CMD_RESET);
-	}
-	i = 2;
-error_alloc_chan:
-	for (i = i - 1; i >= 0; i--)
-		gpi_reset_chan(gpii_chan, GPI_CH_CMD_DE_ALLOC);
-error_alloc_ev_ring:
+unwind:
+	unwind_ret = gpi_unwind_deep_sleep_restore(gpii);
+	if (unwind_ret)
+		GPII_ERR(gpii, GPI_DBG_COMMON, "Restore unwind failed: %d\n", unwind_ret);
+disable_interrupts:
 	gpi_disable_interrupts(gpii);
 	return ret;
 }

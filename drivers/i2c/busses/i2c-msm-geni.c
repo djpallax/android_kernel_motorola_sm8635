@@ -244,6 +244,7 @@ struct geni_i2c_dev {
 	bool bus_recovery_enable; /* To be enabled by client if needed */
 	bool i2c_test_dev; /* Set this DT flag to enable test bus dump for an SE */
 	bool is_deep_sleep; /* For deep sleep restore the config similar to the probe. */
+	bool gpi_resume_pending;
 	struct geni_i2c_ssr i2c_ssr;
 	struct geni_se_rsc  rsc;
 };
@@ -825,12 +826,6 @@ static int geni_i2c_prepare(struct geni_i2c_dev *gi2c)
 
 		if (proto != GENI_SE_I2C) {
 			dev_err(gi2c->dev, "Invalid proto %d\n", proto);
-			if (!gi2c->is_le_vm) {
-				geni_se_resources_off(&gi2c->i2c_rsc);
-				geni_icc_disable(&gi2c->i2c_rsc);
-				if (gi2c->is_i2c_hub)
-					clk_disable_unprepare(gi2c->core_clk);
-			}
 			return -ENXIO;
 		}
 
@@ -2649,6 +2644,30 @@ static int i2c_initiate_bus_recovery(struct geni_i2c_dev *gi2c)
 	return ret;
 }
 
+static int geni_i2c_gpi_resume(struct geni_i2c_dev *gi2c)
+{
+	int ret;
+
+	if (!gi2c->tx_c)
+		return 0;
+
+	/* The TX command restores both DMA channels and the event ring. */
+	if (gi2c->is_deep_sleep)
+		gi2c->tx_ev.cmd = MSM_GPI_DEEP_SLEEP_INIT;
+	ret = dmaengine_resume(gi2c->tx_c);
+	if (gi2c->is_deep_sleep)
+		gi2c->tx_ev.cmd = MSM_GPI_DEFAULT;
+	if (ret) {
+		I2C_LOG_ERR(gi2c->ipcl, true, gi2c->dev,
+			    "GPI resume failed: %d\n", ret);
+		return ret;
+	}
+
+	gi2c->is_deep_sleep = false;
+	gi2c->gpi_resume_pending = false;
+	return 0;
+}
+
 /**
  * geni_i2c_xfer() - Performs non GSI mode data transfer
  * @adap: Master controller handle
@@ -2701,6 +2720,12 @@ static int geni_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[],
 				    "error turning SE resources:%d\n", ret);
 			return ret;
 		}
+	}
+
+	if (gi2c->gpi_resume_pending) {
+		ret = geni_i2c_gpi_resume(gi2c);
+		if (ret)
+			goto geni_i2c_txn_ret;
 	}
 
 	// WAR : Complete previous pending cancel cmd
@@ -2793,7 +2818,6 @@ static int geni_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[],
 			"Buf logging pointer not available\n");
 
 	if (gi2c->se_mode == GSI_ONLY) {
-		mutex_unlock(&gi2c->i2c_ssr.ssr_lock);
 		/* If any message with zero length is encountered in a
 		 * transfer then return with an error code.
 		 */
@@ -2802,10 +2826,12 @@ static int geni_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[],
 				I2C_LOG_ERR(gi2c->ipcl, false, gi2c->dev,
 					    "%s: I2C msg[%d] length is NULL\n",
 					    __func__, i);
-				return -EINVAL;
+				ret = -EINVAL;
+				goto geni_i2c_txn_ret;
 			}
 		}
 
+		mutex_unlock(&gi2c->i2c_ssr.ssr_lock);
 		ret = geni_i2c_gsi_xfer(adap, msgs, num);
 		mutex_lock(&gi2c->i2c_ssr.ssr_lock);
 		goto geni_i2c_txn_ret;
@@ -3251,42 +3277,30 @@ static int geni_i2c_hib_resume_noirq(struct device *device)
  * get sync/put sync in LE-VM -> do lock/unlock gpii
  */
 #if IS_ENABLED(CONFIG_PM)
-static int geni_i2c_gpi_pause_resume(struct geni_i2c_dev *gi2c, bool is_suspend)
+static int geni_i2c_gpi_pause(struct geni_i2c_dev *gi2c)
 {
-	int tx_ret = 0;
+	int ret;
 
-	/* Do dma operations only for tx channel here, as it takes care of rx channel
-	 * also internally from the GPI driver functions. if we call for both channels,
-	 * will see channels in wrong state due to double operations.
-	 */
+	if (!gi2c->tx_c)
+		return 0;
 
-	if (gi2c->tx_c) {
-		if (is_suspend) {
-			tx_ret = dmaengine_pause(gi2c->tx_c);
-		} else {
-			/* For deep sleep need to restore the config similar to the probe,
-			 * hence using MSM_GPI_DEEP_SLEEP_INIT flag, in gpi_resume it will
-			 * do similar to the probe. After this we should set this flag to
-			 * MSM_GPI_DEFAULT, means gpi probe state is restored.
-			 */
-			if (gi2c->is_deep_sleep)
-				gi2c->tx_ev.cmd = MSM_GPI_DEEP_SLEEP_INIT;
-
-			tx_ret = dmaengine_resume(gi2c->tx_c);
-			if (gi2c->is_deep_sleep) {
-				gi2c->tx_ev.cmd = MSM_GPI_DEFAULT;
-				gi2c->is_deep_sleep = false;
-			}
-		}
-
-		if (tx_ret) {
-			I2C_LOG_ERR(gi2c->ipcl, true, gi2c->dev,
-				    "%s failed: tx:%d status:%d\n",
-				    __func__, tx_ret, is_suspend);
-			return -EINVAL;
-		}
+	if (gi2c->gpi_resume_pending) {
+		ret = geni_i2c_gpi_resume(gi2c);
+		if (ret)
+			return -EBUSY;
 	}
-	return 0;
+
+	/* The TX command pauses both DMA channels. */
+	ret = dmaengine_pause(gi2c->tx_c);
+	if (!ret)
+		return 0;
+
+	I2C_LOG_ERR(gi2c->ipcl, true, gi2c->dev, "GPI pause failed: %d\n", ret);
+	if (!gi2c->is_le_vm)
+		gi2c->gpi_resume_pending = true;
+
+	/* Keep runtime PM usable while the suspend can be retried. */
+	return -EBUSY;
 }
 
 static int geni_i2c_runtime_suspend(struct device *dev)
@@ -3303,7 +3317,7 @@ static int geni_i2c_runtime_suspend(struct device *dev)
 
 	if (gi2c->se_mode == GSI_ONLY) {
 		if (!gi2c->is_le_vm) {
-			ret = geni_i2c_gpi_pause_resume(gi2c, true);
+			ret = geni_i2c_gpi_pause(gi2c);
 			if (ret) {
 				I2C_LOG_ERR(gi2c->ipcl, false, gi2c->dev,
 					"%s: ret:%d\n", __func__, ret);
@@ -3328,7 +3342,7 @@ static int geni_i2c_runtime_suspend(struct device *dev)
 		geni_i2c_unlock_bus(gi2c);
 
 		if (gi2c->se_mode == GSI_ONLY) {
-			ret = geni_i2c_gpi_pause_resume(gi2c, true);
+			ret = geni_i2c_gpi_pause(gi2c);
 			if (ret) {
 				I2C_LOG_ERR(gi2c->ipcl, false, gi2c->dev,
 					"%s: ret:%d\n", __func__, ret);
@@ -3363,7 +3377,7 @@ skip_bw_vote:
 
 static int geni_i2c_runtime_resume(struct device *dev)
 {
-	int ret = 0;
+	int ret = 0, off_ret;
 	struct geni_i2c_dev *gi2c = dev_get_drvdata(dev);
 	unsigned long long start_time;
 
@@ -3392,7 +3406,7 @@ static int geni_i2c_runtime_resume(struct device *dev)
 		if (ret) {
 			I2C_LOG_ERR(gi2c->ipcl, true, gi2c->dev,
 			"%s failing at icc set bw ret=%d\n", __func__, ret);
-			return ret;
+			goto disable_icc;
 		}
 
 skip_bw_vote:
@@ -3401,19 +3415,19 @@ skip_bw_vote:
 			if (ret) {
 				I2C_LOG_DBG(gi2c->ipcl, false, gi2c->dev,
 				"%s failing at core clk prepare enable ret=%d\n", __func__, ret);
-				return ret;
+				goto disable_icc;
 			}
 		}
 
 		/* Do not control clk/gpio/icb for LE-VM */
 		ret = geni_se_resources_on(&gi2c->i2c_rsc);
 		if (ret)
-			return ret;
+			goto disable_core_clk;
 
 		ret = geni_i2c_prepare(gi2c);
 		if (ret) {
 			dev_err(gi2c->dev, "I2C prepare failed: %d\n", ret);
-			return ret;
+			goto resources_off;
 		}
 
 		geni_write_reg(0x7f, gi2c->base, GENI_OUTPUT_CTRL);
@@ -3427,12 +3441,9 @@ skip_bw_vote:
 			enable_irq(gi2c->irq);
 
 		if (gi2c->se_mode == GSI_ONLY) {
-			ret = geni_i2c_gpi_pause_resume(gi2c, false);
-			if (ret) {
-				I2C_LOG_ERR(gi2c->ipcl, false, gi2c->dev,
-					"%s: ret:%d\n", __func__, ret);
-				return ret;
-			}
+			ret = geni_i2c_gpi_resume(gi2c);
+			if (ret)
+				goto resources_off;
 		}
 
 	} else if (gi2c->is_le_vm && gi2c->first_xfer_done) {
@@ -3452,7 +3463,7 @@ skip_bw_vote:
 		}
 
 		if (gi2c->se_mode == GSI_ONLY) {
-			ret = geni_i2c_gpi_pause_resume(gi2c, false);
+			ret = geni_i2c_gpi_resume(gi2c);
 			if (ret) {
 				I2C_LOG_ERR(gi2c->ipcl, false, gi2c->dev,
 					"%s: ret:%d\n", __func__, ret);
@@ -3472,6 +3483,23 @@ skip_bw_vote:
 	geni_capture_stop_time(&gi2c->i2c_rsc, gi2c->ipc_log_kpi, __func__,
 			       gi2c->i2c_kpi, start_time, 0, 0);
 	return 0;
+
+resources_off:
+	if (gi2c->is_shared) {
+		geni_se_common_clks_off(gi2c->i2c_rsc.clk,
+					gi2c->m_ahb_clk, gi2c->s_ahb_clk);
+	} else {
+		off_ret = geni_se_resources_off(&gi2c->i2c_rsc);
+		if (off_ret)
+			dev_err(gi2c->dev, "Failed to unwind SE resources: %d\n", off_ret);
+	}
+disable_core_clk:
+	if (gi2c->is_i2c_hub)
+		clk_disable_unprepare(gi2c->core_clk);
+disable_icc:
+	if (!gi2c->skip_bw_vote)
+		geni_icc_disable(&gi2c->i2c_rsc);
+	return ret;
 }
 
 static int geni_i2c_suspend_late(struct device *device)
@@ -3501,21 +3529,25 @@ static int geni_i2c_suspend_late(struct device *device)
 				"late I2C transaction request\n");
 		return -EBUSY;
 	}
+	ret = 0;
+	pm_runtime_disable(device);
 	if (!pm_runtime_status_suspended(device)) {
 		I2C_LOG_DBG(gi2c->ipcl, false, gi2c->dev,
 			"%s: Force suspend\n", __func__);
-		geni_i2c_runtime_suspend(device);
-		pm_runtime_disable(device);
+		ret = geni_i2c_runtime_suspend(device);
+		if (ret)
+			goto enable_runtime_pm;
 		pm_runtime_set_suspended(device);
-		pm_runtime_enable(device);
 	}
 
 	geni_se_ssc_clk_enable(&gi2c->rsc, false);
+enable_runtime_pm:
+	pm_runtime_enable(device);
 	i2c_unlock_bus(&gi2c->adap, I2C_LOCK_SEGMENT);
 	I2C_LOG_DBG(gi2c->ipcl, false, gi2c->dev, "%s ret=%d\n", __func__, ret);
 	geni_capture_stop_time(&gi2c->i2c_rsc, gi2c->ipc_log_kpi, __func__,
 			       gi2c->i2c_kpi, start_time, 0, 0);
-	return 0;
+	return ret;
 }
 #else
 static int geni_i2c_runtime_suspend(struct device *dev)
